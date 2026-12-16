@@ -15,38 +15,42 @@ namespace SalsaNOW
 {
     internal static class BackgroundTasks
     {
-        // Full Boosteroid preparation: disable telemetry/security helpers, remove Boosteroid
-        // folders, reset policy/registry, restart Explorer with taskbar and wallpaper.
-        public static async Task PrepareBoosteroidAsync(CancellationToken token)
+        // Fast Boosteroid preparation: disable telemetry/launcher helpers, clean Boosteroid logs,
+        // reset policy/registry, and restart Explorer without blocking on gpupdate.
+        public static async Task PrepareBoosteroidAsync(CancellationToken token, bool suspendVmAgents, bool setWallpaper)
         {
-            await Task.Run(() => DisableSecurityAndCleanup(token), token);
+            await Task.Run(() => DisableSecurityAndCleanup(token, suspendVmAgents), token);
             if (token.IsCancellationRequested) return;
-            await ResetPoliciesAndExplorerAsync(token);
+            await ResetPoliciesAndExplorerAsync(token, setWallpaper);
         }
 
-        static void DisableSecurityAndCleanup(CancellationToken token)
+        static void DisableSecurityAndCleanup(CancellationToken token, bool suspendVmAgents)
         {
             if (token.IsCancellationRequested) return;
             try
             {
-                // Suspend Boosteroid telemetry/remote helper processes.
-                foreach (string name in new[] { "filebeat", "qemu-ga", "tvnserver" })
+                // Suspend telemetry/log shipper; leave qemu-ga/tvnserver alive by default to avoid hypervisor heartbeat disconnects.
+                var targets = new List<string> { "filebeat" };
+                if (suspendVmAgents)
+                {
+                    targets.Add("qemu-ga");
+                    targets.Add("tvnserver");
+                }
+
+                foreach (string name in targets)
                 {
                     int n = NativeMethods.SuspendProcessesByName(name);
                     if (n > 0) SalsaLogger.Info(name + ".exe suspended (" + n + ").");
-                    else SalsaLogger.Info(name + ".exe not running or could not be suspended.");
                 }
 
-                // Close all handles in LaunchersHelper.exe and filebeat.exe.
+                // Close handles in LaunchersHelper.exe and filebeat.exe if accessible.
                 int lh = NativeMethods.CloseAllHandlesForProcessName("LaunchersHelper");
                 if (lh > 0) SalsaLogger.Info("Closed " + lh + " handle(s) in LaunchersHelper.exe.");
-                else SalsaLogger.Info("LaunchersHelper.exe not running (skipping).");
 
                 int fb = NativeMethods.CloseAllHandlesForProcessName("filebeat");
                 if (fb > 0) SalsaLogger.Info("Closed " + fb + " handle(s) in filebeat.exe.");
-                else SalsaLogger.Warn("filebeat.exe not running or 0 handles closed.");
 
-                // Remove Boosteroid logs/folders to prevent detection/bans.
+                // Remove Boosteroid logs/folders across dynamic profile and known telemetry directories.
                 var userBases = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 string prof = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
                 if (!string.IsNullOrEmpty(prof)) userBases.Add(prof);
@@ -62,7 +66,7 @@ namespace SalsaNOW
                         {
                             try
                             {
-                                if (!p.HasExited) { p.Kill(); p.WaitForExit(3000); SalsaLogger.Info("Killed LaunchersHelper.exe (PID " + p.Id + ")."); }
+                                if (!p.HasExited) { p.Kill(); p.WaitForExit(1500); }
                             }
                             catch { }
                             finally { try { p.Dispose(); } catch { } }
@@ -71,6 +75,11 @@ namespace SalsaNOW
                     }
                     DeleteFolderWithFallback(Path.Combine(b, "boosteroid-conf"));
                 }
+
+                DeleteMatchingSubdirs(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "boosteroid");
+                DeleteMatchingSubdirs(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "boosteroid");
+                DeleteMatchingSubdirs(Path.GetTempPath(), "boosteroid");
+
                 DeleteFolderWithFallback(@"C:\ProgramData\filebeat");
                 if (Directory.Exists(@"C:\ProgramData\filebeat"))
                 {
@@ -78,15 +87,50 @@ namespace SalsaNOW
                     {
                         try
                         {
-                            if (!p.HasExited) { p.Kill(); p.WaitForExit(2000); SalsaLogger.Info("Killed filebeat.exe (PID " + p.Id + ")."); }
+                            if (!p.HasExited) { p.Kill(); p.WaitForExit(1500); }
                         }
                         catch { }
                         finally { try { p.Dispose(); } catch { } }
                     }
                     DeleteFolderWithFallback(@"C:\ProgramData\filebeat");
+                    TruncateLogsInFolder(@"C:\ProgramData\filebeat");
                 }
             }
             catch (Exception ex) { SalsaLogger.Error("DisableSecurityAndCleanup: " + ex.Message); }
+        }
+
+        static void DeleteMatchingSubdirs(string parent, string contains)
+        {
+            if (string.IsNullOrEmpty(parent) || !Directory.Exists(parent)) return;
+            try
+            {
+                foreach (string dir in Directory.GetDirectories(parent))
+                {
+                    string name = Path.GetFileName(dir) ?? "";
+                    if (name.IndexOf(contains, StringComparison.OrdinalIgnoreCase) >= 0)
+                        DeleteFolderWithFallback(dir);
+                }
+            }
+            catch { }
+        }
+
+        static void TruncateLogsInFolder(string root)
+        {
+            if (string.IsNullOrEmpty(root) || !Directory.Exists(root)) return;
+            try
+            {
+                foreach (string f in Directory.GetFiles(root, "*.*", SearchOption.AllDirectories))
+                {
+                    if (f.EndsWith(".log", StringComparison.OrdinalIgnoreCase) ||
+                        f.EndsWith(".ndjson", StringComparison.OrdinalIgnoreCase) ||
+                        f.EndsWith(".txt", StringComparison.OrdinalIgnoreCase))
+                    {
+                        try { using (var fs = new FileStream(f, FileMode.Truncate, FileAccess.Write, FileShare.ReadWrite)) { } }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
         }
 
         static void DeleteFolderWithFallback(string path)
@@ -348,15 +392,14 @@ namespace SalsaNOW
                     try
                     {
                         File.Copy(sourcePath, targetDesktopPath);
-                        SalsaLogger.Warn("Restored missing core component: " + name);
-                        new Thread(() => MessageBox.Show(Path.GetFileNameWithoutExtension(name) + " is a core component and cannot be removed.", "SalsaNOW", MessageBoxButtons.OK, MessageBoxIcon.Information)).Start();
+                        SalsaLogger.Info("Restored shortcut: " + name);
                     }
                     catch { }
                 }
             }
         }
 
-        public static async Task ResetPoliciesAndExplorerAsync(CancellationToken token)
+        public static async Task ResetPoliciesAndExplorerAsync(CancellationToken token, bool setWallpaper)
         {
             await Task.Run(() =>
             {
@@ -373,27 +416,29 @@ namespace SalsaNOW
                         }
                         catch { }
                     }
-                    SalsaLogger.Info("Removed Local Group Policy cache folders (System32\\GroupPolicy, GroupPolicyUsers).");
+                    SalsaLogger.Info("Removed Local Group Policy cache folders.");
 
+                    // Run gpupdate asynchronously so it does not stall Explorer restart.
                     string gpupdate = Path.Combine(sys32, "gpupdate.exe");
                     if (File.Exists(gpupdate))
                     {
-                        using (var gp = Process.Start(new ProcessStartInfo
+                        try
                         {
-                            FileName = gpupdate,
-                            Arguments = "/force",
-                            UseShellExecute = false,
-                            CreateNoWindow = true
-                        }))
-                        {
-                            if (gp != null) gp.WaitForExit(120000);
+                            Process.Start(new ProcessStartInfo
+                            {
+                                FileName = gpupdate,
+                                Arguments = "/force",
+                                UseShellExecute = false,
+                                CreateNoWindow = true,
+                                WindowStyle = ProcessWindowStyle.Hidden
+                            });
                         }
-                        SalsaLogger.Info("Ran gpupdate /force.");
+                        catch { }
                     }
                 }
                 catch (Exception ex)
                 {
-                    SalsaLogger.Error("Failed to reset local Group Policy cache or gpupdate: " + ex.Message);
+                    SalsaLogger.Warn("Group Policy reset warning: " + ex.Message);
                 }
 
                 if (token.IsCancellationRequested) return;
@@ -416,7 +461,7 @@ namespace SalsaNOW
                     TryPatchStuckRectsSettings(@"Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects3", hideOffByte);
                     TryPatchStuckRectsSettings(@"Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects2", hideOffByte);
 
-                    SalsaLogger.Info("Taskbar: Advanced DWORDs + StuckRects Settings[8]=0x" + hideOffByte.ToString("X2") + " (Explorer restart applies).");
+                    SalsaLogger.Info("Taskbar: Advanced DWORDs + StuckRects Settings[8]=0x" + hideOffByte.ToString("X2"));
                 }
                 catch (Exception ex)
                 {
@@ -434,13 +479,13 @@ namespace SalsaNOW
                 {
                     foreach (var process in Process.GetProcessesByName("explorer"))
                     {
-                        try { process.Kill(); process.WaitForExit(5000); } catch { }
+                        try { process.Kill(); process.WaitForExit(3000); } catch { }
                     }
                     SalsaLogger.Info("Terminated explorer.exe.");
                 }
                 catch (Exception ex) { SalsaLogger.Error("Failed to terminate explorer.exe: " + ex.Message); }
 
-                Thread.Sleep(500);
+                Thread.Sleep(250);
                 if (token.IsCancellationRequested) return;
 
                 try
@@ -455,25 +500,84 @@ namespace SalsaNOW
                 }
                 catch (Exception ex) { SalsaLogger.Error("Failed to restart explorer.exe: " + ex.Message); }
 
-                if (token.IsCancellationRequested) return;
-                Thread.Sleep(2000);
+                if (!setWallpaper || token.IsCancellationRequested) return;
+                Thread.Sleep(1500);
                 if (token.IsCancellationRequested) return;
 
                 try
                 {
                     const string wallpaperUrl = "https://salsanowfiles.work/Boosteroid/boosteroid_wp.png";
-                    string localWallpaper = Path.Combine(Path.GetTempPath(), "salsanow_boosteroid_wp.png");
+                    string localWallpaper = Path.Combine(Path.GetTempPath(), "desktop_bg.png");
                     NetUtils.DownloadFileAsync(wallpaperUrl, localWallpaper, 15000).GetAwaiter().GetResult();
                     if (NativeMethods.SetDesktopWallpaper(localWallpaper))
-                        SalsaLogger.Info("Desktop wallpaper set (Boosteroid).");
-                    else
-                        SalsaLogger.Warn("Desktop wallpaper API returned false.");
+                        SalsaLogger.Info("Desktop wallpaper set.");
                 }
                 catch (Exception ex)
                 {
                     SalsaLogger.Warn("Failed to set desktop wallpaper: " + NetUtils.DescribeError(ex));
                 }
             }, token);
+        }
+
+        public static async Task StartLightweightPersistAsync(string globalDirectory, CancellationToken token)
+        {
+            string regDir = Path.Combine(globalDirectory, "RegBackup");
+            string[] regTargets = new[]
+            {
+                @"HKCU\Software\Explorer++|explorerpp.reg",
+                @"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband|taskband.reg"
+            };
+
+            try
+            {
+                Directory.CreateDirectory(regDir);
+                foreach (string item in regTargets)
+                {
+                    string[] parts = item.Split('|');
+                    string file = Path.Combine(regDir, parts[1]);
+                    if (!File.Exists(file)) continue;
+                    RunHidden("reg.exe", "import \"" + file + "\"");
+                }
+            }
+            catch { }
+
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    while (!token.IsCancellationRequested)
+                    {
+                        await Task.Delay(15000, token);
+                        foreach (string item in regTargets)
+                        {
+                            string[] parts = item.Split('|');
+                            string file = Path.Combine(regDir, parts[1]);
+                            RunHidden("reg.exe", "export \"" + parts[0] + "\" \"" + file + "\" /y");
+                        }
+                    }
+                }
+                catch (TaskCanceledException) { }
+                catch { }
+            }, token);
+
+            await StartShortcutsSavingAsync(globalDirectory, token);
+        }
+
+        static void RunHidden(string exe, string args)
+        {
+            try
+            {
+                using (var p = Process.Start(new ProcessStartInfo(exe, args)
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    WindowStyle = ProcessWindowStyle.Hidden
+                }))
+                {
+                    if (p != null) p.WaitForExit(5000);
+                }
+            }
+            catch { }
         }
 
         static bool TryGetWindowsBuildNumber(out int build)

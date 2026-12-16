@@ -19,10 +19,13 @@ namespace SalsaNOW
         private static readonly object DnsLock = new object();
         private static bool _dnsChecked = false;
 
+        private const string BrowserUa =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
         public static WebClient CreateWebClient()
         {
             var wc = new WebClient();
-            wc.Headers.Add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) SalsaNOW-Boosteroid");
+            wc.Headers.Add("User-Agent", BrowserUa);
             wc.Headers.Add("Cache-Control", "no-cache");
             wc.Headers.Add("Pragma", "no-cache");
             return wc;
@@ -162,7 +165,7 @@ namespace SalsaNOW
                     var req = (HttpWebRequest)WebRequest.Create(ep);
                     req.Method = "GET";
                     req.Accept = "application/dns-json";
-                    req.UserAgent = "SalsaNOW-Boosteroid";
+                    req.UserAgent = BrowserUa;
                     req.Timeout = 5000;
                     req.ReadWriteTimeout = 5000;
 
@@ -247,7 +250,7 @@ namespace SalsaNOW
                 var req = (HttpWebRequest)WebRequest.Create(connectUrl);
                 req.Method = "GET";
                 req.AllowAutoRedirect = false;
-                req.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) SalsaNOW-Boosteroid";
+                req.UserAgent = BrowserUa;
                 req.Headers.Add("Cache-Control", "no-cache");
                 req.Headers.Add("Pragma", "no-cache");
                 req.Timeout = timeoutMs;

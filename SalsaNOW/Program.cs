@@ -2,7 +2,6 @@
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
-using System.Linq;
 using System.Net;
 using System.Reflection;
 using System.Threading;
@@ -20,13 +19,18 @@ namespace SalsaNOW
         private static bool skipExplorerReset = false;
         private static bool skipApps = false;
         private static bool keepConsole = false;
+        private static bool writeDiskLog = false;
         private static bool skipDnsFix = false;
+        private static bool useRemoteApps = false;
+        private static bool suspendVmAgents = false;
+        private static bool setWallpaper = false;
+        private static bool exitAfterSetup = false;
+        private static bool enablePersist = false;
         private static Mutex instanceMutex;
 
         [STAThread]
         static int Main(string[] args)
         {
-            // Must run before any method that uses Newtonsoft.Json is JIT-compiled.
             EmbeddedAssemblies.Register();
             try
             {
@@ -41,7 +45,7 @@ namespace SalsaNOW
 
         static async Task<int> MainAsync(string[] args)
         {
-            Console.Title = ""; // Hidden due to Boosteroid detection
+            Console.Title = "";
 
             for (int i = 0; i < args.Length; i++)
             {
@@ -52,7 +56,18 @@ namespace SalsaNOW
                 else if (a == "--no-explorer") skipExplorerReset = true;
                 else if (a == "--no-apps") skipApps = true;
                 else if (a == "--keep-console") keepConsole = true;
+                else if (a == "--log") writeDiskLog = true;
                 else if (a == "--no-dns") skipDnsFix = true;
+                else if (a == "--remote-apps") useRemoteApps = true;
+                else if (a == "--suspend-vm-agents") suspendVmAgents = true;
+                else if (a == "--wallpaper") setWallpaper = true;
+                else if (a == "--exit") exitAfterSetup = true;
+                else if (a == "--persist") enablePersist = true;
+            }
+
+            if (!keepConsole)
+            {
+                try { NativeMethods.ShowWindow(NativeMethods.GetConsoleWindow(), NativeMethods.SW_HIDE); } catch { }
             }
 
             ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
@@ -65,42 +80,36 @@ namespace SalsaNOW
             if (!isBoosteroid && !forceMode)
             {
                 Console.WriteLine("[!] Not a Boosteroid environment. Use --force to run anyway.");
-                await Task.Delay(3000);
+                await Task.Delay(1500);
                 return 0;
             }
 
             if (!TryAcquireSingleInstance())
             {
-                Console.WriteLine("[!] SalsaNOW Boosteroid is already running. Exiting...");
-                await Task.Delay(2000);
+                Console.WriteLine("[!] Already running. Exiting...");
+                await Task.Delay(1000);
                 return 0;
             }
 
-            await Startup();
-            SalsaSettings.Load(globalDirectory);
+            Startup();
 
-            // Fire and forget non-blocking background services
-            if (!skipExplorerReset)
-                _ = BackgroundTasks.PrepareBoosteroidAsync(cts.Token);
-            else
-            {
-                _ = BackgroundTasks.CloseHandlesLaunchersHelper(cts.Token);
-                _ = BackgroundTasks.CleanlogsLauncherHelper(cts.Token);
-            }
-
-            if (!keepConsole)
-            {
-                _ = Task.Run(async () =>
+            Task prepTask = !skipExplorerReset
+                ? BackgroundTasks.PrepareBoosteroidAsync(cts.Token, suspendVmAgents, setWallpaper)
+                : Task.Run(async () =>
                 {
-                    await Task.Delay(2000);
-                    try { NativeMethods.ShowWindow(NativeMethods.GetConsoleWindow(), NativeMethods.SW_HIDE); } catch { }
+                    await BackgroundTasks.CloseHandlesLaunchersHelper(cts.Token);
+                    await BackgroundTasks.CleanlogsLauncherHelper(cts.Token);
                 });
-            }
 
-            if (!skipApps)
+            Task appsTask = !skipApps
+                ? InstallAppsSafeAsync()
+                : Task.CompletedTask;
+
+            await Task.WhenAll(prepTask, appsTask);
+
+            if (enablePersist && !exitAfterSetup)
             {
-                try { await AppInstaller.AppsInstallAsync(globalDirectory, customAppsJsonPath); }
-                catch (Exception ex) { SalsaLogger.Error("Apps install failed: " + ex.Message); }
+                _ = BackgroundTasks.StartLightweightPersistAsync(globalDirectory, cts.Token);
             }
 
             string batch = Path.Combine(globalDirectory, "StartupBatch.bat");
@@ -118,8 +127,17 @@ namespace SalsaNOW
                 catch (Exception ex) { SalsaLogger.Error("StartupBatch failed: " + ex.Message); }
             }
 
+            SalsaLogger.Info("Setup complete.");
+            if (exitAfterSetup) return 0;
+
             try { await Task.Delay(Timeout.Infinite, cts.Token); } catch (TaskCanceledException) { }
             return 0;
+        }
+
+        static async Task InstallAppsSafeAsync()
+        {
+            try { await AppInstaller.AppsInstallAsync(globalDirectory, customAppsJsonPath, useRemoteApps); }
+            catch (Exception ex) { SalsaLogger.Error("Apps install failed: " + ex.Message); }
         }
 
         static bool DetectBoosteroid()
@@ -147,7 +165,6 @@ namespace SalsaNOW
                     try
                     {
                         string n = p.ProcessName ?? "";
-                        // Do NOT match "boosteroid" alone: the client viewer Boosteroid.exe runs on the user's home PC.
                         if (string.Equals(n, "LaunchersHelper", StringComparison.OrdinalIgnoreCase))
                             return true;
                         if (string.Equals(n, "filebeat", StringComparison.OrdinalIgnoreCase)) hasFilebeat = true;
@@ -168,22 +185,25 @@ namespace SalsaNOW
         static string ResolveGlobalDirectory()
         {
             if (!string.IsNullOrWhiteSpace(customDirectory)) return Path.GetFullPath(customDirectory);
-            string env = Environment.GetEnvironmentVariable("SALSANOW_DIR");
+            string env = Environment.GetEnvironmentVariable("RUNTIME_DIR") ?? Environment.GetEnvironmentVariable("SALSANOW_DIR");
             if (!string.IsNullOrWhiteSpace(env)) return Path.GetFullPath(env);
 
             string exeDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location) ?? Directory.GetCurrentDirectory();
             var candidates = new List<string>();
-            if (Directory.Exists(@"I:\")) candidates.Add(@"I:\Apps\SalsaNOW");
-            candidates.Add(Path.Combine(exeDir, "SalsaNOWData"));
-            candidates.Add(@"C:\Users\user\SalsaNOW");
-            candidates.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SalsaNOW"));
-            candidates.Add(Path.Combine(Path.GetTempPath(), "SalsaNOW"));
+            if (Directory.Exists(@"I:\")) candidates.Add(@"I:\Apps\RuntimeData");
+
+            // Reuse existing SalsaNOWData if already populated, otherwise prefer neutral RuntimeData.
+            string legacyLocal = Path.Combine(exeDir, "SalsaNOWData");
+            if (Directory.Exists(legacyLocal)) candidates.Add(legacyLocal);
+            candidates.Add(Path.Combine(exeDir, "RuntimeData"));
+            candidates.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SteamCache"));
+            candidates.Add(Path.Combine(Path.GetTempPath(), "WinRtCache"));
 
             foreach (string candidate in candidates)
             {
                 if (IsWritableDirectory(candidate)) return candidate;
             }
-            return Path.Combine(Path.GetTempPath(), "SalsaNOW");
+            return Path.Combine(Path.GetTempPath(), "WinRtCache");
         }
 
         static bool IsWritableDirectory(string path)
@@ -191,7 +211,7 @@ namespace SalsaNOW
             try
             {
                 Directory.CreateDirectory(path);
-                string probe = Path.Combine(path, ".write_test_" + Guid.NewGuid().ToString("N"));
+                string probe = Path.Combine(path, ".wt_" + Guid.NewGuid().ToString("N"));
                 File.WriteAllText(probe, "ok");
                 File.Delete(probe);
                 return true;
@@ -199,42 +219,19 @@ namespace SalsaNOW
             catch { return false; }
         }
 
-        static async Task Startup()
+        static void Startup()
         {
-            try
-            {
-                globalDirectory = ResolveGlobalDirectory();
-                Directory.CreateDirectory(globalDirectory);
+            globalDirectory = ResolveGlobalDirectory();
+            Directory.CreateDirectory(globalDirectory);
 
-                // Initialize Logger here so it knows the global directory path
-                SalsaLogger.Initialize(globalDirectory);
-                SalsaLogger.Info("SalsaNOW Boosteroid starting. Data directory: " + globalDirectory);
+            SalsaLogger.Initialize(globalDirectory, writeDiskLog);
+            SalsaLogger.Info("Runtime started. Data directory: " + globalDirectory);
 
-                if (!skipDnsFix)
-                    NetUtils.EnsureSystemDnsBypassed();
-
-                string cfg = Path.Combine(globalDirectory, "SalsaNOWConfig.ini");
-                if (!File.Exists(cfg))
-                {
-                    try
-                    {
-                        await NetUtils.DownloadFileAsync("https://salsanowfiles.work/jsons/SalsaNOWConfig.ini", cfg, 15000);
-                    }
-                    catch (Exception ex)
-                    {
-                        try { if (File.Exists(cfg)) File.Delete(cfg); } catch { }
-                        SalsaLogger.Warn("Could not download SalsaNOWConfig.ini: " + NetUtils.DescribeError(ex));
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                SalsaLogger.UploadLogAndShowError(ex.Message);
-                Environment.Exit(0);
-            }
+            if (!skipDnsFix)
+                NetUtils.EnsureSystemDnsBypassed();
         }
 
-        private const string InstanceMutexName = @"Local\SalsaNOW.Boosteroid.SingleInstance";
+        private const string InstanceMutexName = @"Local\WinRtHost.Session.Lock";
 
         static bool TryAcquireSingleInstance()
         {

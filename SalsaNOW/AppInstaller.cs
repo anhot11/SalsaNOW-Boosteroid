@@ -20,34 +20,37 @@ namespace SalsaNOW
             "https://salsanowfiles.work/jsons/apps.json"
         };
 
-        // Parallel installation of user-defined apps from remote and local JSON sources
-        public static async Task AppsInstallAsync(string globalDirectory, string customAppsJsonPath)
+        // Parallel installation of user-defined apps from local/embedded (or optional remote) JSON sources
+        public static async Task AppsInstallAsync(string globalDirectory, string customAppsJsonPath, bool useRemoteApps = false)
         {
             List<Apps> apps = new List<Apps>();
             string loadedFrom = null;
 
-            foreach (string url in RemoteAppUrls)
+            if (useRemoteApps)
             {
-                try
+                foreach (string url in RemoteAppUrls)
                 {
-                    string json = await NetUtils.DownloadStringAsync(url, 15000);
-                    var list = JsonConvert.DeserializeObject<List<Apps>>(json);
-                    if (list != null && list.Count > 0)
+                    try
                     {
-                        apps = list;
-                        loadedFrom = url;
-                        break;
+                        string json = await NetUtils.DownloadStringAsync(url, 15000);
+                        var list = JsonConvert.DeserializeObject<List<Apps>>(json);
+                        if (list != null && list.Count > 0)
+                        {
+                            apps = list;
+                            loadedFrom = url;
+                            break;
+                        }
                     }
+                    catch (Exception ex) { SalsaLogger.Warn("Apps list " + url + " failed: " + NetUtils.DescribeError(ex)); }
                 }
-                catch (Exception ex) { SalsaLogger.Warn("Apps list " + url + " failed: " + NetUtils.DescribeError(ex)); }
+
+                if (loadedFrom != null)
+                    SalsaLogger.Info("Loaded apps list from " + loadedFrom + " (" + apps.Count + " apps).");
+                else
+                    SalsaLogger.Warn("Remote apps list unavailable. Using embedded/local lists.");
             }
 
-            if (loadedFrom != null)
-                SalsaLogger.Info("Loaded apps list from " + loadedFrom + " (" + apps.Count + " apps).");
-            else
-                SalsaLogger.Warn("No remote apps list could be loaded. Trying local/embedded lists...");
-
-            // Fallback to embedded apps-boosteroid.json if remote failed
+            // Load embedded Boosteroid-clean list (no GFN-only GameManager/SalsaSteam bloat) if remote wasn't used or failed.
             if (apps.Count == 0)
             {
                 try
@@ -62,7 +65,7 @@ namespace SalsaNOW
                                 if (embApps != null && embApps.Count > 0)
                                 {
                                     apps = embApps;
-                                    SalsaLogger.Info("Loaded embedded apps-boosteroid.json (" + apps.Count + " apps).");
+                                    SalsaLogger.Info("Loaded embedded apps list (" + apps.Count + " apps).");
                                 }
                             }
                         }

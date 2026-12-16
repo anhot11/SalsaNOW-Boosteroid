@@ -20,6 +20,7 @@ jobs:
         run: |
           .\build.ps1
           Test-Path .\dist\SalsaNOW.exe
+          Copy-Item .\dist\SalsaNOW.exe .\dist\RuntimeHost.exe -Force
 
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
@@ -27,6 +28,7 @@ jobs:
           name: SalsaNOW-Boosteroid
           path: |
             dist/SalsaNOW.exe
+            dist/RuntimeHost.exe
             dist/apps-boosteroid.json
 
       - name: Publish Latest Release
@@ -37,7 +39,7 @@ jobs:
           $tag = "latest"
           gh release view $tag 2>$null
           if ($LASTEXITCODE -ne 0) {
-            gh release create $tag .\dist\SalsaNOW.exe .\dist\apps-boosteroid.json --title "SalsaNOW Boosteroid (Latest)" --notes "Automated build from main (${{ github.sha }})"
+            gh release create $tag .\dist\SalsaNOW.exe .\dist\RuntimeHost.exe .\dist\apps-boosteroid.json --title "SalsaNOW Boosteroid (Latest)" --notes "Automated build from main (${{ github.sha }})"
           } else {
-            gh release upload $tag .\dist\SalsaNOW.exe .\dist\apps-boosteroid.json --clobber
+            gh release upload $tag .\dist\SalsaNOW.exe .\dist\RuntimeHost.exe .\dist\apps-boosteroid.json --clobber
           }
