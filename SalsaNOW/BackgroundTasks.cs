@@ -216,6 +216,20 @@ namespace SalsaNOW
             catch (Exception ex) { SalsaLogger.Warn("Could not fix HKLM Winlogon: " + ex.Message); }
         }
 
+        static void ClearExplorerPolicyRestrictions()
+        {
+            foreach (string subKey in new[]
+            {
+                @"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer\DisallowRun",
+                @"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer",
+                @"Software\Microsoft\Windows\CurrentVersion\Policies\System"
+            })
+            {
+                try { Registry.CurrentUser.DeleteSubKeyTree(subKey, false); } catch { }
+            }
+            SalsaLogger.Info("Cleared HKCU Explorer/System policy restrictions.");
+        }
+
         public static async Task CloseHandlesLaunchersHelper(CancellationToken token)
         {
             await Task.Run(() =>
@@ -465,6 +479,7 @@ namespace SalsaNOW
                     if (token.IsCancellationRequested) return;
 
                     FixWinlogonRegistry();
+                    ClearExplorerPolicyRestrictions();
 
                     try
                     {

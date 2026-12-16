@@ -23,9 +23,10 @@ namespace SalsaNOW
         private static readonly Regex SteamIdRx = new Regex(@"\b7656119\d{10}\b", RegexOptions.Compiled);
         private static readonly Regex EmailRx = new Regex(@"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}", RegexOptions.Compiled);
         private static readonly Regex KeySecretRx = new Regex(
-            @"(?i)([""']?(?:password|passwd|pwd|secret|token|refresh[_-]?token|access[_-]?token|webapi[_-]?key|apikey|api[_-]?key|auth|bearer|cookie|session[_-]?key|sentinel|guard[_-]?data|connect[_-]?cache|autologinuser|accountname|personaname|lastowner|email)[""']?(?:\s*[:=]\s*|\s+))(""[^""\r\n]*""|\S+)",
+            @"(?i)([""']?(?:password|passwd|pwd|secret|token|refresh[_-]?token|access[_-]?token|webapi[_-]?key|apikey|api[_-]?key|auth|bearer|cookie|session[_-]?key|sentinel|guard[_-]?data|connect[_-]?cache|autologinuser|accountname|personaname|lastowner|steamappuser|steamuser|email)[""']?(?:\s*[:=]\s*|\s+))(""[^""\r\n]*""|\S+)",
             RegexOptions.Compiled);
         private static readonly Regex LongBlobRx = new Regex(@"\b[A-Fa-f0-9]{48,}\b|[A-Za-z0-9+/]{64,}={0,2}", RegexOptions.Compiled);
+        private static readonly Regex CtrlCharRx = new Regex(@"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]", RegexOptions.Compiled);
 
         public static string SanitizeText(string input)
         {
@@ -35,6 +36,7 @@ namespace SalsaNOW
             s = KeySecretRx.Replace(s, m => m.Groups[1].Value + "[REDACTED]");
             s = EmailRx.Replace(s, "[REDACTED_EMAIL]");
             s = LongBlobRx.Replace(s, m => m.Value.Length > 48 ? "[REDACTED_BLOB_" + m.Value.Length + "]" : m.Value);
+            s = CtrlCharRx.Replace(s, "");
             return s;
         }
 
@@ -171,6 +173,8 @@ namespace SalsaNOW
 
             if (string.Equals(stageTag, "pre", StringComparison.OrdinalIgnoreCase) || deepSnapshot)
                 AppendBoosteroidState(sb);
+            else
+                AppendBoosteroidLogsTail(sb);
 
             if (string.Equals(stageTag, "pre", StringComparison.OrdinalIgnoreCase))
                 AppendBoosteroidBinaryStrings(sb);
@@ -334,7 +338,7 @@ namespace SalsaNOW
                 sb.AppendLine("[DIR] " + root);
                 try
                 {
-                    var files = Directory.GetFiles(root, "*.*", SearchOption.AllDirectories).Take(160).ToArray();
+                    var files = EnumerateFilesSafe(root, 200);
                     foreach (string f in files)
                     {
                         try
@@ -350,11 +354,12 @@ namespace SalsaNOW
                     {
                         string ext = Path.GetExtension(f).ToLowerInvariant();
                         string rel = f.Substring(root.Length).TrimStart('\\');
+                        if (rel.IndexOf("node_modules", StringComparison.OrdinalIgnoreCase) >= 0) continue;
                         if (ext == ".yml" || ext == ".yaml" || ext == ".json" || ext == ".ini" ||
                             ext == ".conf" || ext == ".xml" || ext == ".cfg" || ext == ".bat" ||
                             ext == ".cmd" || ext == ".ps1")
                         {
-                            string content = ReadHeadSafe(f, 3500);
+                            string content = ReadHeadSafe(f, 4500);
                             if (!string.IsNullOrEmpty(content))
                             {
                                 sb.AppendLine("  --- CONFIG: " + rel + " ---");
@@ -365,6 +370,8 @@ namespace SalsaNOW
                                  (rel.IndexOf("log", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                   rel.IndexOf("filebeat", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                   rel.IndexOf("helper", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                  rel.IndexOf("node", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                  rel.IndexOf("vdd", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                   rel.IndexOf("main", StringComparison.OrdinalIgnoreCase) >= 0))
                         {
                             string tail = ReadTailLinesSafe(f, 35, 3500);
@@ -381,6 +388,59 @@ namespace SalsaNOW
                     sb.AppendLine("  ERR enumerating " + root + ": " + ex.Message);
                 }
             }
+        }
+
+        static void AppendBoosteroidLogsTail(StringBuilder sb)
+        {
+            sb.AppendLine("\n=== BOOSTEROID LIVE LOGS TAIL ===");
+            string userProf = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            foreach (string logDir in new[]
+            {
+                Path.Combine(userProf, @"boosteroid-experience\logs"),
+                @"C:\Users\user\boosteroid-experience\logs"
+            }.Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                if (!Directory.Exists(logDir)) continue;
+                foreach (string f in EnumerateFilesSafe(logDir, 40))
+                {
+                    string ext = Path.GetExtension(f).ToLowerInvariant();
+                    if (ext != ".txt" && ext != ".log" && ext != ".ndjson") continue;
+                    string rel = f.Substring(logDir.Length).TrimStart('\\');
+                    string tail = ReadTailLinesSafe(f, 20, 2000);
+                    if (!string.IsNullOrEmpty(tail))
+                    {
+                        sb.AppendLine("  --- " + rel + " ---");
+                        sb.AppendLine(tail);
+                    }
+                }
+            }
+        }
+
+        static List<string> EnumerateFilesSafe(string root, int maxFiles)
+        {
+            var result = new List<string>();
+            var stack = new Stack<string>();
+            stack.Push(root);
+            while (stack.Count > 0 && result.Count < maxFiles)
+            {
+                string dir = stack.Pop();
+                string name = Path.GetFileName(dir) ?? "";
+                if (name.Equals("System Volume Information", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("$RECYCLE.BIN", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                try
+                {
+                    foreach (string f in Directory.GetFiles(dir))
+                    {
+                        result.Add(f);
+                        if (result.Count >= maxFiles) break;
+                    }
+                    foreach (string sub in Directory.GetDirectories(dir))
+                        stack.Push(sub);
+                }
+                catch { }
+            }
+            return result;
         }
 
         static void AppendSteamTelemetry(StringBuilder sb, bool deepSnapshot, string exePath)
@@ -829,7 +889,11 @@ namespace SalsaNOW
                     byte[] raw;
                     using (var fs = new FileStream(bin, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
                     {
-                        int cap = (int)Math.Min(fs.Length, 8 * 1024 * 1024);
+                        // For pkg/Node binaries (like main.exe ~39MB), the JS payload lives in the trailing portion of the file.
+                        int maxRead = 24 * 1024 * 1024;
+                        if (fs.Length > maxRead && Path.GetFileName(bin).Equals("main.exe", StringComparison.OrdinalIgnoreCase))
+                            fs.Seek(fs.Length - maxRead, SeekOrigin.Begin);
+                        int cap = (int)Math.Min(fs.Length - fs.Position, maxRead);
                         raw = new byte[cap];
                         int off = 0;
                         while (off < cap)
@@ -841,26 +905,44 @@ namespace SalsaNOW
                     }
 
                     var hits = new HashSet<string>(StringComparer.Ordinal);
-                    ExtractFilteredAsciiStrings(raw, hits, 90);
-                    ExtractFilteredUtf16Strings(raw, hits, 120);
-                    foreach (string h in hits.Take(120))
+                    ExtractFilteredAsciiStrings(raw, hits, 180);
+                    ExtractFilteredUtf16Strings(raw, hits, 240);
+                    foreach (string h in hits.Take(160))
                         sb.AppendLine("  " + h);
                 }
                 catch (Exception ex) { sb.AppendLine("  ERR: " + ex.Message); }
             }
+
+            try
+            {
+                var pipes = Directory.GetFiles(@"\\.\pipe\").Where(p =>
+                {
+                    string l = p.ToLowerInvariant();
+                    return l.Contains("bstr") || l.Contains("boost") || l.Contains("steam") ||
+                           l.Contains("qemu") || l.Contains("filebeat") || l.Contains("launch") ||
+                           l.Contains("dxg") || l.Contains("vdd") || l.Contains("xbox");
+                }).Take(40).ToArray();
+                sb.AppendLine("PIPES(filtered): " + (pipes.Length == 0 ? "(none)" : string.Join(" | ", pipes)));
+            }
+            catch { }
         }
 
         static bool IsInterestingBinaryString(string s)
         {
-            if (string.IsNullOrEmpty(s) || s.Length < 6 || s.Length > 200) return false;
+            if (string.IsNullOrEmpty(s) || s.Length < 6 || s.Length > 220) return false;
             string l = s.ToLowerInvariant();
+            if (l.Contains("w3.org/") || l.Contains("oasis-open") || l.Contains("relaxng") || l.Contains("purl.org") ||
+                l.Contains("sectigo.com") || l.Contains("digicert.com") || l.Contains("comodoca.com"))
+                return false;
             return l.Contains("http://") || l.Contains("https://") || l.Contains("ws://") || l.Contains("wss://") ||
-                   l.Contains(@"\\.\pipe\") || l.Contains("idle") || l.Contains("timeout") || l.Contains("heartbeat") ||
-                   l.Contains("session") || l.Contains("terminat") || l.Contains("shutdown") || l.Contains("disconnect") ||
-                   l.Contains("steam") || l.Contains("launcher") || l.Contains("blacklist") || l.Contains("whitelist") ||
-                   l.Contains("filebeat") || l.Contains("boosteroid") || l.Contains("dxgcap") || l.Contains("qemu") ||
-                   l.Contains("tvn") || l.Contains(".exe") || l.Contains("hklm") || l.Contains("hkcu") ||
-                   l.Contains("software\\") || l.Contains("dns") || l.Contains("kill") || l.Contains("suspend");
+                   l.Contains(@"\\.\pipe\") || l.Contains("bstr-") || l.Contains("idle") || l.Contains("timeout") ||
+                   l.Contains("heartbeat") || l.Contains("session") || l.Contains("terminat") || l.Contains("shutdown") ||
+                   l.Contains("disconnect") || l.Contains("ending session") || l.Contains("process scan") ||
+                   l.Contains("disallow") || l.Contains("taskbar") || l.Contains("steam") || l.Contains("launcher") ||
+                   l.Contains("blacklist") || l.Contains("whitelist") || l.Contains("filebeat") || l.Contains("boosteroid") ||
+                   l.Contains("dxgcap") || l.Contains("qemu") || l.Contains("tvn") || l.Contains(".exe") ||
+                   l.Contains("hklm") || l.Contains("hkcu") || l.Contains("software\\") || l.Contains("dns") ||
+                   l.Contains("kill") || l.Contains("suspend");
         }
 
         static void ExtractFilteredAsciiStrings(byte[] data, HashSet<string> hits, int maxHits)
@@ -972,6 +1054,7 @@ namespace SalsaNOW
             {
                 Tuple.Create(Registry.LocalMachine, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", "HKLM\\Policies\\System"),
                 Tuple.Create(Registry.CurrentUser, @"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer", "HKCU\\Policies\\Explorer"),
+                Tuple.Create(Registry.CurrentUser, @"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer\DisallowRun", "HKCU\\Policies\\DisallowRun"),
                 Tuple.Create(Registry.CurrentUser, @"Software\Microsoft\Windows\CurrentVersion\Policies\System", "HKCU\\Policies\\System"),
                 Tuple.Create(Registry.LocalMachine, @"SOFTWARE\Policies\Microsoft\Windows Defender", "HKLM\\Policies\\Defender"),
                 Tuple.Create(Registry.LocalMachine, @"SOFTWARE\Policies\Microsoft\Windows\System", "HKLM\\Policies\\WinSystem")
@@ -1054,7 +1137,17 @@ namespace SalsaNOW
             }
             catch (Exception ex)
             {
-                sb.AppendLine("[" + channel + "] ERR: " + ex.Message);
+                sb.AppendLine("[" + channel + "] EventLogReader ERR (" + ex.Message + "), trying wevtutil...");
+                try
+                {
+                    string wt = RunText("wevtutil.exe", "qe \"" + channel + "\" /c:8 /rd:true /f:text", 3500);
+                    if (!string.IsNullOrWhiteSpace(wt))
+                    {
+                        var lines = wt.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).Take(25);
+                        foreach (string wl in lines) sb.AppendLine("  " + wl);
+                    }
+                }
+                catch { }
             }
         }
 

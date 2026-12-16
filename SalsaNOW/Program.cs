@@ -32,9 +32,9 @@ namespace SalsaNOW
         private static bool skipDiag = false;
         private static bool autoUploadDiag = true;
         private static bool diagOnly = false;
-        private static bool noCleanup = false;
+        private static bool enableCleanup = false;
         private static bool noHandleClose = false;
-        private static bool keepAlive = false;
+        private static bool keepAlive = true;
         private static bool snapshotNow = false;
         private static string diagHookUrl = null;
         private static string activeFlagsSummary = "";
@@ -83,9 +83,11 @@ namespace SalsaNOW
                 else if (a == "--no-diag") skipDiag = true;
                 else if (a == "--no-auto-diag") autoUploadDiag = false;
                 else if (a == "--diag-only") diagOnly = true;
-                else if (a == "--no-cleanup") noCleanup = true;
+                else if (a == "--cleanup") enableCleanup = true;
+                else if (a == "--no-cleanup") enableCleanup = false;
                 else if (a == "--no-handle-close") noHandleClose = true;
                 else if (a == "--keep-alive") keepAlive = true;
+                else if (a == "--no-keep-alive") keepAlive = false;
                 else if (a == "--snapshot-now") snapshotNow = true;
                 else if (a == "--diag-hook" && i + 1 < args.Length) { diagHookUrl = args[++i]; }
             }
@@ -157,7 +159,7 @@ namespace SalsaNOW
                     cts.Token,
                     suspendVmAgents,
                     setWallpaper,
-                    runCleanup: !noCleanup,
+                    runCleanup: enableCleanup,
                     closeHandles: !noHandleClose,
                     resetExplorer: !skipExplorerReset)
                 : Task.CompletedTask;
@@ -304,11 +306,11 @@ namespace SalsaNOW
 
                 var presets = new Dictionary<string, string>
                 {
-                    { "1_Normal_Seguro.bat", "" },
+                    { "1_Normal_SinCerrarBoosteroid.bat", "" },
                     { "2_Solo_Diagnostico.bat", "--diag-only --keep-console" },
-                    { "3_Sin_Tocar_Boosteroid.bat", "--no-cleanup --keep-console" },
-                    { "4_Sin_Cerrar_Handles.bat", "--no-handle-close --keep-console" },
-                    { "5_KeepAlive_Sin_Explorer.bat", "--keep-alive --no-explorer --keep-console" },
+                    { "3_Con_Limpieza_Boosteroid.bat", "--cleanup --keep-console" },
+                    { "4_Sin_Explorer_Restart.bat", "--no-explorer --keep-console" },
+                    { "5_Consola_Y_Log.bat", "--keep-console --log" },
                     { "6_Snapshot_Ahora.bat", "--snapshot-now --keep-console" }
                 };
 
