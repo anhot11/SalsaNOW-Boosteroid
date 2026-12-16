@@ -240,9 +240,11 @@ namespace SalsaNOW
                 Tuple.Create(60000, "t90s"),
                 Tuple.Create(90000, "t3m"),
                 Tuple.Create(120000, "t5m"),
-                Tuple.Create(180000, "t8m"),
-                Tuple.Create(180000, "t11m"),
-                Tuple.Create(240000, "t15m"),
+                Tuple.Create(60000, "t6m"),
+                Tuple.Create(60000, "t7m"),
+                Tuple.Create(120000, "t9m"),
+                Tuple.Create(180000, "t12m"),
+                Tuple.Create(180000, "t15m"),
                 Tuple.Create(300000, "t20m")
             };
 

@@ -53,6 +53,7 @@ namespace SalsaNOW
                 int lastRunningSteamApp = GetSteamRunningAppId();
                 DateTime lastEventCheckUtc = DateTime.UtcNow.AddSeconds(-5);
                 var alertCooldown = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+                var logOffsets = InitBoosteroidLogOffsets();
 
                 while (!token.IsCancellationRequested)
                 {
@@ -64,6 +65,13 @@ namespace SalsaNOW
 
                     try
                     {
+                        // 0. Keep taskbar visible if Boosteroid's LaunchersHelper hides Shell_TrayWnd
+                        if (NativeMethods.EnsureTaskbarVisible(out string tbAction) && !string.IsNullOrEmpty(tbAction))
+                            Record("Taskbar restored: " + tbAction);
+
+                        // 0b. Live tail LaunchersHelperLog.txt & node-be.txt for immediate closing/inactivity alerts
+                        CheckBoosteroidLogsLive(logOffsets, diagHookUrl, alertCooldown);
+
                         // 1. Process starts & exits
                         var curProcs = SnapshotWatchedProcesses();
                         foreach (var kv in curProcs)
@@ -215,6 +223,66 @@ namespace SalsaNOW
                                 if (rec.Id == 1000 || rec.Id == 1001 || rec.Id == 1074 || rec.Id == 6006 || rec.Id == 7031 || rec.Id == 7034)
                                     TriggerUrgentAlert(line, diagHookUrl, cooldown, "evt:" + rec.Id);
                                 count++;
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+        }
+
+        static Dictionary<string, long> InitBoosteroidLogOffsets()
+        {
+            var map = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+            string userProf = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            foreach (string dir in new[] { Path.Combine(userProf, @"boosteroid-experience\logs"), @"C:\Users\user\boosteroid-experience\logs" }.Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                foreach (string name in new[] { "LaunchersHelperLog.txt", "node-be.txt" })
+                {
+                    string p = Path.Combine(dir, name);
+                    if (map.ContainsKey(p)) continue;
+                    try { map[p] = File.Exists(p) ? new FileInfo(p).Length : 0L; }
+                    catch { map[p] = 0L; }
+                }
+            }
+            return map;
+        }
+
+        static void CheckBoosteroidLogsLive(Dictionary<string, long> offsets, string diagHookUrl, Dictionary<string, DateTime> cooldown)
+        {
+            foreach (string p in offsets.Keys.ToList())
+            {
+                try
+                {
+                    if (!File.Exists(p)) continue;
+                    long prev = offsets[p];
+                    using (var fs = new FileStream(p, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                    {
+                        long len = fs.Length;
+                        if (len < prev) prev = 0;
+                        if (len == prev) continue;
+                        long toRead = Math.Min(len - prev, 16384);
+                        fs.Seek(len - toRead, SeekOrigin.Begin);
+                        using (var sr = new StreamReader(fs, Encoding.UTF8, true))
+                        {
+                            string chunk = sr.ReadToEnd();
+                            offsets[p] = len;
+                            string tag = Path.GetFileNameWithoutExtension(p);
+                            foreach (string raw in chunk.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                            {
+                                string l = raw.Trim();
+                                if (l.Length == 0) continue;
+                                string low = l.ToLowerInvariant();
+                                if (low.Contains("inactivity") || low.Contains("ending session") || low.Contains("closing session") ||
+                                    low.Contains("unexpected") || low.Contains("keepalive") || low.Contains("close_vm") ||
+                                    low.Contains("process scan") || low.Contains("timing") || low.Contains("shutdown") ||
+                                    low.Contains("[error]") || low.Contains("failed") || low.Contains("terminated") ||
+                                    low.Contains("taskbar"))
+                                {
+                                    string shortLine = tag + ": " + (l.Length > 200 ? l.Substring(0, 200) : l);
+                                    Record(shortLine);
+                                    TriggerUrgentAlert(shortLine, diagHookUrl, cooldown, "blog:" + tag + ":" + (low.Contains("inactiv") ? "idle" : low.Contains("ending") || low.Contains("closing") ? "end" : "warn"));
+                                }
                             }
                         }
                     }

@@ -630,8 +630,113 @@ namespace SalsaNOW
             return "(unknown)";
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RECT
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
+        public const uint SPI_SETWORKAREA = 0x002F;
+        public const uint SPI_GETWORKAREA = 0x0030;
+        const uint SWP_NOSIZE = 0x0001;
+        const uint SWP_NOMOVE = 0x0002;
+        const uint SWP_NOZORDER = 0x0004;
+        const uint SWP_NOACTIVATE = 0x0010;
+        const uint SWP_SHOWWINDOW = 0x0040;
+
         [DllImport("user32.dll")]
         static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+        [DllImport("user32.dll")]
+        static extern int GetSystemMetrics(int nIndex);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        static extern bool SystemParametersInfo(uint uiAction, uint uiParam, ref RECT pvParam, uint fWinIni);
+
+        public static string GetTaskbarSummary()
+        {
+            try
+            {
+                IntPtr tray = FindWindow("Shell_TrayWnd", null);
+                int sw = GetSystemMetrics(0);
+                int sh = GetSystemMetrics(1);
+                RECT wa = new RECT();
+                bool hasWa = SystemParametersInfo(SPI_GETWORKAREA, 0, ref wa, 0);
+                string waStr = hasWa ? string.Format("({0},{1},{2},{3})", wa.Left, wa.Top, wa.Right, wa.Bottom) : "?";
+                if (tray == IntPtr.Zero)
+                    return string.Format("Shell_TrayWnd=missing | Screen={0}x{1} | WorkArea={2}", sw, sh, waStr);
+                bool vis = IsWindowVisible(tray);
+                GetWindowRect(tray, out RECT tr);
+                return string.Format("Shell_TrayWnd=0x{0:X} vis={1} rect=({2},{3},{4},{5}) | Screen={6}x{7} | WorkArea={8}",
+                    tray.ToInt64(), vis, tr.Left, tr.Top, tr.Right, tr.Bottom, sw, sh, waStr);
+            }
+            catch { return "(taskbar err)"; }
+        }
+
+        public static bool EnsureTaskbarVisible(out string action)
+        {
+            action = null;
+            try
+            {
+                IntPtr tray = FindWindow("Shell_TrayWnd", null);
+                if (tray == IntPtr.Zero)
+                {
+                    action = "missing";
+                    return false;
+                }
+
+                var changes = new List<string>();
+                if (!IsWindowVisible(tray))
+                {
+                    ShowWindow(tray, SW_SHOW);
+                    SetWindowPos(tray, IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                    changes.Add("ShowWindow(Shell_TrayWnd)");
+                }
+
+                IntPtr sec = FindWindow("Shell_SecondaryTrayWnd", null);
+                if (sec != IntPtr.Zero && !IsWindowVisible(sec))
+                {
+                    ShowWindow(sec, SW_SHOW);
+                    changes.Add("ShowWindow(Shell_SecondaryTrayWnd)");
+                }
+
+                int sw = GetSystemMetrics(0);
+                int sh = GetSystemMetrics(1);
+                RECT tr;
+                RECT wa = new RECT();
+                if (sw > 0 && sh > 0 && GetWindowRect(tray, out tr) && SystemParametersInfo(SPI_GETWORKAREA, 0, ref wa, 0))
+                {
+                    int trayHeight = tr.Bottom - tr.Top;
+                    int targetBottom = (tr.Top > sh / 2 && tr.Top < sh && trayHeight > 10 && trayHeight < sh / 3)
+                        ? tr.Top
+                        : (sh - 48);
+                    if (wa.Bottom >= sh && targetBottom < sh)
+                    {
+                        RECT fixedWa = new RECT { Left = 0, Top = 0, Right = sw, Bottom = targetBottom };
+                        if (SystemParametersInfo(SPI_SETWORKAREA, 0, ref fixedWa, SPIF_SENDCHANGE))
+                            changes.Add("WorkAreaBottom=" + targetBottom);
+                    }
+                }
+
+                if (changes.Count == 0) return false;
+                action = string.Join(", ", changes);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                action = "err:" + ex.Message;
+                return false;
+            }
+        }
 
         public static List<string> GetWindowsSummaryForPids(HashSet<int> targetPids)
         {

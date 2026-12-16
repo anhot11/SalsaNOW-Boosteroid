@@ -507,11 +507,11 @@ namespace SalsaNOW
                             }
                         }
 
-                        byte hideOffByte = GetStuckRectsAlwaysShowByte();
-                        TryPatchStuckRectsSettings(@"Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects3", hideOffByte);
-                        TryPatchStuckRectsSettings(@"Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects2", hideOffByte);
+                        string patchLog = "";
+                        patchLog += TryPatchStuckRectsSettings(@"Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects3");
+                        TryPatchStuckRectsSettings(@"Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects2");
 
-                        SalsaLogger.Info("Taskbar: Advanced DWORDs + StuckRects Settings[8]=0x" + hideOffByte.ToString("X2"));
+                        SalsaLogger.Info("Taskbar: Advanced DWORDs" + (string.IsNullOrEmpty(patchLog) ? "" : " + StuckRects3 Settings[8]=" + patchLog));
                     }
                     catch (Exception ex)
                     {
@@ -540,13 +540,36 @@ namespace SalsaNOW
 
                     try
                     {
-                        Process.Start(new ProcessStartInfo
+                        bool startedUnelevated = false;
+                        RunHidden("schtasks.exe", "/run /tn \"CreateExplorerShellUnelevatedTask\"");
+                        for (int w = 0; w < 25; w++)
                         {
-                            FileName = explorerPath,
-                            WorkingDirectory = winDir,
-                            UseShellExecute = true
-                        });
-                        SalsaLogger.Info("Restarted explorer.exe.");
+                            if (NativeMethods.FindWindow("Shell_TrayWnd", null) != IntPtr.Zero)
+                            {
+                                startedUnelevated = true;
+                                break;
+                            }
+                            Thread.Sleep(100);
+                        }
+
+                        if (startedUnelevated)
+                        {
+                            SalsaLogger.Info("Restarted explorer.exe (unelevated shell task).");
+                        }
+                        else
+                        {
+                            Process.Start(new ProcessStartInfo
+                            {
+                                FileName = explorerPath,
+                                WorkingDirectory = winDir,
+                                UseShellExecute = true
+                            });
+                            Thread.Sleep(500);
+                            SalsaLogger.Info("Restarted explorer.exe (direct fallback).");
+                        }
+
+                        if (NativeMethods.EnsureTaskbarVisible(out string tbAction) && !string.IsNullOrEmpty(tbAction))
+                            SalsaLogger.Info("Taskbar visibility enforced: " + tbAction);
                     }
                     catch (Exception ex) { SalsaLogger.Error("Failed to restart explorer.exe: " + ex.Message); }
                 }
@@ -687,47 +710,23 @@ namespace SalsaNOW
             catch { }
         }
 
-        static bool TryGetWindowsBuildNumber(out int build)
-        {
-            build = 0;
-            try
-            {
-                using (var k = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion"))
-                {
-                    if (k == null) return false;
-                    object v = k.GetValue("CurrentBuild");
-                    if (v is int i) { build = i; return true; }
-                    if (v is string s && int.TryParse(s, out int b)) { build = b; return true; }
-                    v = k.GetValue("CurrentBuildNumber");
-                    if (v is string s2 && int.TryParse(s2, out int b2)) { build = b2; return true; }
-                }
-            }
-            catch { }
-            return false;
-        }
-
-        static byte GetStuckRectsAlwaysShowByte()
-        {
-            if (TryGetWindowsBuildNumber(out int build) && build >= 22000)
-                return 0x22;
-            return 0x02;
-        }
-
-        static void TryPatchStuckRectsSettings(string explorerSubKey, byte byteAtOffset8)
+        static string TryPatchStuckRectsSettings(string explorerSubKey)
         {
             try
             {
                 using (var stuck = Registry.CurrentUser.OpenSubKey(explorerSubKey, true))
                 {
-                    if (stuck == null) return;
+                    if (stuck == null) return "";
                     var settings = stuck.GetValue("Settings") as byte[];
-                    if (settings == null || settings.Length <= 8) return;
+                    if (settings == null || settings.Length <= 8) return "";
                     byte[] copy = (byte[])settings.Clone();
-                    copy[8] = byteAtOffset8;
+                    byte updated = (byte)((copy[8] & ~0x01) | 0x02);
+                    copy[8] = updated;
                     stuck.SetValue("Settings", copy, RegistryValueKind.Binary);
+                    return "0x" + updated.ToString("X2");
                 }
             }
-            catch { }
+            catch { return ""; }
         }
     }
 }

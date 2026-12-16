@@ -232,6 +232,7 @@ namespace SalsaNOW
             sb.AppendLine("User: " + Environment.UserName + " | IsAdmin=" + IsAdministrator() + " | UptimeMs=" + NativeMethods.GetTickCount64());
             sb.AppendLine("LastInputIdleMs: " + NativeMethods.GetLastInputIdleMs() + " | Foreground: " + NativeMethods.GetForegroundWindowSummary());
             sb.AppendLine("Display: " + NativeMethods.GetDisplayModeSummary() + " | GPU: " + GetGpuSummary());
+            sb.AppendLine("Taskbar: " + NativeMethods.GetTaskbarSummary());
             sb.AppendLine("ExeDir: " + (Path.GetDirectoryName(exePath) ?? ""));
             sb.AppendLine("DataDir: " + globalDirectory);
             sb.AppendLine("UserProfile: " + Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
@@ -448,7 +449,8 @@ namespace SalsaNOW
                 string dir = stack.Pop();
                 string name = Path.GetFileName(dir) ?? "";
                 if (name.Equals("System Volume Information", StringComparison.OrdinalIgnoreCase) ||
-                    name.Equals("$RECYCLE.BIN", StringComparison.OrdinalIgnoreCase))
+                    name.Equals("$RECYCLE.BIN", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("taskbarX", StringComparison.OrdinalIgnoreCase))
                     continue;
                 try
                 {
@@ -722,14 +724,16 @@ namespace SalsaNOW
         static void AppendWaterfoxState(StringBuilder sb, string globalDirectory)
         {
             sb.AppendLine("\n=== WATERFOX STATE ===");
-            string pol = Path.Combine(globalDirectory, @"Waterfox\distribution\policies.json");
+            string polCore = Path.Combine(globalDirectory, @"Waterfox\core\distribution\policies.json");
+            string polRoot = Path.Combine(globalDirectory, @"Waterfox\distribution\policies.json");
+            string pol = File.Exists(polCore) ? polCore : (File.Exists(polRoot) ? polRoot : polCore);
             if (File.Exists(pol))
             {
-                sb.AppendLine("policies.json:\n" + ReadHeadSafe(pol, 2000));
+                sb.AppendLine("policies.json (" + pol + "):\n" + ReadHeadSafe(pol, 2000));
             }
             else
             {
-                sb.AppendLine("policies.json: (missing at " + pol + ")");
+                sb.AppendLine("policies.json: (missing at " + polCore + ")");
             }
 
             string wfProfiles = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"Waterfox\Profiles");
@@ -904,7 +908,7 @@ namespace SalsaNOW
                 if (!Directory.Exists(root)) continue;
                 try
                 {
-                    foreach (string name in new[] { "main.exe", "LaunchersHelper.exe", "DXGCap.exe" })
+                    foreach (string name in new[] { "main.exe", "LaunchersHelper.exe", "DXGCap.exe", "sp.js" })
                     {
                         string p = Path.Combine(root, name);
                         if (File.Exists(p)) bins.Add(p);
@@ -917,15 +921,16 @@ namespace SalsaNOW
 
             foreach (string bin in bins.Distinct(StringComparer.OrdinalIgnoreCase).Take(6))
             {
-                sb.AppendLine("--- BIN: " + Path.GetFileName(bin) + " (" + FormatBytes(new FileInfo(bin).Length) + ") ---");
+                string fileName = Path.GetFileName(bin);
+                sb.AppendLine("--- BIN: " + fileName + " (" + FormatBytes(new FileInfo(bin).Length) + ") ---");
                 try
                 {
                     byte[] raw;
                     using (var fs = new FileStream(bin, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
                     {
-                        // For pkg/Node binaries (like main.exe ~39MB), the JS payload lives in the trailing portion of the file.
-                        int maxRead = 24 * 1024 * 1024;
-                        if (fs.Length > maxRead && Path.GetFileName(bin).Equals("main.exe", StringComparison.OrdinalIgnoreCase))
+                        // For pkg/Node binaries (like main.exe ~39MB), Boosteroid's app JS is packed near the end.
+                        int maxRead = fileName.Equals("main.exe", StringComparison.OrdinalIgnoreCase) ? (10 * 1024 * 1024) : (24 * 1024 * 1024);
+                        if (fs.Length > maxRead && (fileName.Equals("main.exe", StringComparison.OrdinalIgnoreCase) || fileName.Equals("sp.js", StringComparison.OrdinalIgnoreCase)))
                             fs.Seek(fs.Length - maxRead, SeekOrigin.Begin);
                         int cap = (int)Math.Min(fs.Length - fs.Position, maxRead);
                         raw = new byte[cap];
@@ -936,6 +941,11 @@ namespace SalsaNOW
                             if (n <= 0) break;
                             off += n;
                         }
+                    }
+
+                    if (fileName.Equals("main.exe", StringComparison.OrdinalIgnoreCase) || fileName.Equals("sp.js", StringComparison.OrdinalIgnoreCase))
+                    {
+                        AppendKeywordSnippets(sb, raw, new[] { "keepalive_vm", "close_vm", "vmauto", "inactivity", "closing session", "ending session", "tested_vm", "HideTaskbar", "LaunchersHelper" }, 18);
                     }
 
                     var hits = new HashSet<string>(StringComparer.Ordinal);
@@ -961,10 +971,41 @@ namespace SalsaNOW
             catch { }
         }
 
+        static void AppendKeywordSnippets(StringBuilder sb, byte[] raw, string[] keywords, int maxSnippets)
+        {
+            if (raw == null || raw.Length == 0) return;
+            try
+            {
+                string text = Encoding.ASCII.GetString(raw);
+                int added = 0;
+                foreach (string kw in keywords)
+                {
+                    int idx = 0;
+                    int perKw = 0;
+                    while (added < maxSnippets && perKw < 3)
+                    {
+                        idx = text.IndexOf(kw, idx, StringComparison.OrdinalIgnoreCase);
+                        if (idx < 0) break;
+                        int start = Math.Max(0, idx - 80);
+                        int len = Math.Min(text.Length - start, kw.Length + 180);
+                        string snip = text.Substring(start, len);
+                        snip = Regex.Replace(snip, @"[^\x20-\x7E]+", " ").Trim();
+                        sb.AppendLine("  [KW:" + kw + "] " + snip);
+                        added++;
+                        perKw++;
+                        idx += kw.Length;
+                    }
+                }
+            }
+            catch { }
+        }
+
         static bool IsInterestingBinaryString(string s)
         {
             if (string.IsNullOrEmpty(s) || s.Length < 6 || s.Length > 220) return false;
-            string l = s.ToLowerInvariant();
+            string trim = s.TrimStart();
+            if (trim.StartsWith("//") || trim.StartsWith("*")) return false;
+            string l = trim.ToLowerInvariant();
             if (l.Contains("w3.org/") || l.Contains("oasis-open") || l.Contains("relaxng") || l.Contains("purl.org") ||
                 l.Contains("sectigo.com") || l.Contains("digicert.com") || l.Contains("comodoca.com"))
                 return false;
