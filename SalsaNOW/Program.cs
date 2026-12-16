@@ -275,7 +275,7 @@ namespace SalsaNOW
             SalsaLogger.Info("Runtime started. Data directory: " + globalDirectory);
 
             if (!skipDnsFix)
-                NetUtils.EnsureSystemDnsBypassed();
+                NetUtils.EnsureSystemDnsBypassed(!exitAfterSetup);
         }
 
         private const string InstanceMutexName = @"Local\WinRtHost.Session.Lock";

@@ -190,7 +190,9 @@ namespace SalsaNOW
             catch (Exception ex) { SalsaLogger.Error("Shortcut creation failed for " + name + ": " + ex.Message); }
         }
 
-        // Enables Cloudflare DoH inside Waterfox via enterprise policy (works without Windows admin rights)
+        // Enables direct Cloudflare DoH inside Waterfox via enterprise policy.
+        // Waterfox enables Oblivious HTTP (network.trr.use_ohttp=true -> dooh.waterfox.net) by default,
+        // which fails when Boosteroid's DNS sinkhole blocks *.waterfox.net / dooh.cloudflare-dns.com.
         private static void ConfigureWaterfoxDoh(string waterfoxDir)
         {
             try
@@ -207,11 +209,19 @@ namespace SalsaNOW
                     "      \"ProviderURL\": \"https://1.1.1.1/dns-query\",\n" +
                     "      \"Fallback\": false,\n" +
                     "      \"Locked\": false\n" +
+                    "    },\n" +
+                    "    \"Preferences\": {\n" +
+                    "      \"network.trr.use_ohttp\": { \"Value\": false, \"Status\": \"default\" },\n" +
+                    "      \"network.trr.ohttp.relay_uri\": { \"Value\": \"\", \"Status\": \"default\" },\n" +
+                    "      \"network.trr.ohttp.config_uri\": { \"Value\": \"\", \"Status\": \"default\" },\n" +
+                    "      \"network.trr.ohttp.uri\": { \"Value\": \"\", \"Status\": \"default\" },\n" +
+                    "      \"network.trr.confirmationNS\": { \"Value\": \"skip\", \"Status\": \"default\" },\n" +
+                    "      \"network.trr.request_timeout_mode_trronly_ms\": { \"Value\": 5000, \"Status\": \"default\" }\n" +
                     "    }\n" +
                     "  }\n" +
                     "}\n";
                 File.WriteAllText(policyPath, policyJson);
-                SalsaLogger.Info("Configured Waterfox DoH policy (1.1.1.1).");
+                SalsaLogger.Info("Configured Waterfox DoH policy (1.1.1.1, OHTTP disabled).");
             }
             catch (Exception ex)
             {

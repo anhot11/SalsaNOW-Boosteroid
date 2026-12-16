@@ -16,8 +16,29 @@ namespace SalsaNOW
         private static readonly ConcurrentDictionary<string, string> DohCache =
             new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
+        private sealed class CachedWireResponse
+        {
+            public byte[] Data;
+            public DateTime ExpiresUtc;
+        }
+
+        private static readonly ConcurrentDictionary<string, CachedWireResponse> WireCache =
+            new ConcurrentDictionary<string, CachedWireResponse>(StringComparer.Ordinal);
+
         private static readonly object DnsLock = new object();
+        private static readonly object UdpSendLock = new object();
         private static bool _dnsChecked = false;
+        private static bool _localDnsProxyRunning = false;
+
+        static NetUtils()
+        {
+            try
+            {
+                if (ServicePointManager.DefaultConnectionLimit < 32)
+                    ServicePointManager.DefaultConnectionLimit = 32;
+            }
+            catch { }
+        }
 
         private const string BrowserUa =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -65,7 +86,7 @@ namespace SalsaNOW
             }
         }
 
-        public static void EnsureSystemDnsBypassed()
+        public static void EnsureSystemDnsBypassed(bool allowLocalProxy = true)
         {
             lock (DnsLock)
             {
@@ -84,42 +105,266 @@ namespace SalsaNOW
                     return;
                 }
 
-                SalsaLogger.Warn("Boosteroid DNS filter detected. Switching active IPv4 adapters to 1.1.1.1 / 8.8.8.8...");
-                int updated = 0;
-
-                foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
+                bool udp53Open = CanReachUdpDns("1.1.1.1", 1200);
+                if (udp53Open)
                 {
-                    if (nic.OperationalStatus != OperationalStatus.Up) continue;
-                    if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
-                        nic.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
-                    if (!nic.Supports(NetworkInterfaceComponent.IPv4)) continue;
-
-                    string name = nic.Name;
-                    if (string.IsNullOrWhiteSpace(name)) continue;
-
-                    string quoted = name.Replace("\"", "");
-                    if (RunQuiet("netsh.exe", "interface ipv4 set dns name=\"" + quoted + "\" static 1.1.1.1 primary") == 0)
+                    SalsaLogger.Warn("Boosteroid DNS filter detected (UDP/53 open). Switching IPv4 adapters to 1.1.1.1 / 8.8.8.8...");
+                    if (SetActiveAdaptersDns("1.1.1.1", "8.8.8.8") > 0)
                     {
-                        RunQuiet("netsh.exe", "interface ipv4 add dns name=\"" + quoted + "\" 8.8.8.8 index=2");
-                        SalsaLogger.Info("Set DNS 1.1.1.1 / 8.8.8.8 on adapter: " + name);
-                        updated++;
+                        RunQuiet("ipconfig.exe", "/flushdns");
+                        SalsaLogger.Info("Flushed Windows DNS cache.");
+                        return;
                     }
-                }
-
-                if (updated > 0)
-                {
-                    RunQuiet("ipconfig.exe", "/flushdns");
-                    SalsaLogger.Info("Flushed Windows DNS cache.");
                 }
                 else
                 {
-                    SalsaLogger.Warn("Could not update Windows adapter DNS; DoH direct-IP fallback will still be used.");
+                    SalsaLogger.Warn("Boosteroid DNS filter detected (UDP/53 to 1.1.1.1 blocked).");
                 }
+
+                if (allowLocalProxy && StartLocalDohDnsProxy())
+                {
+                    if (SetActiveAdaptersDns("127.0.0.1", null) > 0)
+                    {
+                        RunQuiet("ipconfig.exe", "/flushdns");
+                        SalsaLogger.Info("System DNS routed through local 127.0.0.1:53 DoH forwarder.");
+                        return;
+                    }
+                }
+
+                SalsaLogger.Warn("Could not update Windows adapter DNS; DoH direct-IP fallback will still be used.");
             }
             catch (Exception ex)
             {
                 SalsaLogger.Warn("EnsureSystemDnsBypassed warning: " + ex.Message);
             }
+        }
+
+        private static int SetActiveAdaptersDns(string primaryDns, string secondaryDns)
+        {
+            int updated = 0;
+            foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (nic.OperationalStatus != OperationalStatus.Up) continue;
+                if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                    nic.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
+                if (!nic.Supports(NetworkInterfaceComponent.IPv4)) continue;
+
+                string name = nic.Name;
+                if (string.IsNullOrWhiteSpace(name)) continue;
+
+                string quoted = name.Replace("\"", "");
+                string args = "interface ipv4 set dns name=\"" + quoted + "\" source=static address=" + primaryDns + " register=primary validate=no";
+                if (RunQuiet("netsh.exe", args) == 0)
+                {
+                    if (!string.IsNullOrEmpty(secondaryDns))
+                        RunQuiet("netsh.exe", "interface ipv4 add dns name=\"" + quoted + "\" address=" + secondaryDns + " index=2 validate=no");
+                    SalsaLogger.Info("Set DNS " + primaryDns + (secondaryDns != null ? " / " + secondaryDns : "") + " on adapter: " + name);
+                    updated++;
+                }
+            }
+            return updated;
+        }
+
+        private static bool CanReachUdpDns(string dnsServerIp, int timeoutMs)
+        {
+            try
+            {
+                // Standard DNS A query for github.com
+                byte[] probe = new byte[]
+                {
+                    0x42, 0x42, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                    0x06, (byte)'g', (byte)'i', (byte)'t', (byte)'h', (byte)'u', (byte)'b',
+                    0x03, (byte)'c', (byte)'o', (byte)'m', 0x00,
+                    0x00, 0x01, 0x00, 0x01
+                };
+                using (var udp = new UdpClient())
+                {
+                    udp.Client.ReceiveTimeout = timeoutMs;
+                    udp.Client.SendTimeout = timeoutMs;
+                    var ep = new IPEndPoint(IPAddress.Parse(dnsServerIp), 53);
+                    udp.Send(probe, probe.Length, ep);
+                    IPEndPoint remote = null;
+                    byte[] resp = udp.Receive(ref remote);
+                    return resp != null && resp.Length >= 12 && (resp[3] & 0x0F) == 0 && (resp[6] != 0 || resp[7] != 0);
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        // Minimal RFC 8484 DNS-over-HTTPS proxy on 127.0.0.1:53 (UDP + TCP) for VMs that block outbound UDP/53
+        private static bool StartLocalDohDnsProxy()
+        {
+            if (_localDnsProxyRunning) return true;
+            try
+            {
+                var udp = new UdpClient(new IPEndPoint(IPAddress.Loopback, 53));
+                try
+                {
+                    const int SIO_UDP_CONNRESET = -1744830452;
+                    udp.Client.IOControl((IOControlCode)SIO_UDP_CONNRESET, new byte[] { 0, 0, 0, 0 }, null);
+                }
+                catch { }
+
+                TcpListener tcp = null;
+                try
+                {
+                    tcp = new TcpListener(IPAddress.Loopback, 53);
+                    tcp.Start();
+                }
+                catch
+                {
+                    tcp = null;
+                }
+
+                _localDnsProxyRunning = true;
+
+                Task.Run(async () =>
+                {
+                    while (_localDnsProxyRunning)
+                    {
+                        try
+                        {
+                            UdpReceiveResult res = await udp.ReceiveAsync().ConfigureAwait(false);
+                            byte[] query = res.Buffer;
+                            IPEndPoint remote = res.RemoteEndPoint;
+                            if (query == null || query.Length < 12) continue;
+                            _ = Task.Run(async () =>
+                            {
+                                byte[] reply = await ForwardDnsWireAsync(query).ConfigureAwait(false);
+                                if (reply != null && reply.Length >= 12)
+                                {
+                                    lock (UdpSendLock)
+                                    {
+                                        try { udp.Send(reply, reply.Length, remote); } catch { }
+                                    }
+                                }
+                            });
+                        }
+                        catch (ObjectDisposedException) { break; }
+                        catch { }
+                    }
+                });
+
+                if (tcp != null)
+                {
+                    Task.Run(async () =>
+                    {
+                        while (_localDnsProxyRunning)
+                        {
+                            try
+                            {
+                                TcpClient client = await tcp.AcceptTcpClientAsync().ConfigureAwait(false);
+                                _ = Task.Run(async () =>
+                                {
+                                    using (client)
+                                    using (NetworkStream ns = client.GetStream())
+                                    {
+                                        byte[] lenBuf = new byte[2];
+                                        if (await ReadExactAsync(ns, lenBuf, 2).ConfigureAwait(false) != 2) return;
+                                        int qlen = (lenBuf[0] << 8) | lenBuf[1];
+                                        if (qlen < 12 || qlen > 4096) return;
+                                        byte[] query = new byte[qlen];
+                                        if (await ReadExactAsync(ns, query, qlen).ConfigureAwait(false) != qlen) return;
+                                        byte[] reply = await ForwardDnsWireAsync(query).ConfigureAwait(false);
+                                        if (reply == null || reply.Length < 12) return;
+                                        byte[] outLen = new byte[] { (byte)(reply.Length >> 8), (byte)(reply.Length & 0xFF) };
+                                        await ns.WriteAsync(outLen, 0, 2).ConfigureAwait(false);
+                                        await ns.WriteAsync(reply, 0, reply.Length).ConfigureAwait(false);
+                                    }
+                                });
+                            }
+                            catch (ObjectDisposedException) { break; }
+                            catch { }
+                        }
+                    });
+                }
+
+                return true;
+            }
+            catch (Exception ex)
+            {
+                SalsaLogger.Warn("Could not bind local 127.0.0.1:53 DoH proxy: " + ex.Message);
+                return false;
+            }
+        }
+
+        private static async Task<int> ReadExactAsync(Stream s, byte[] buf, int count)
+        {
+            int off = 0;
+            while (off < count)
+            {
+                int n = await s.ReadAsync(buf, off, count - off).ConfigureAwait(false);
+                if (n <= 0) return off;
+                off += n;
+            }
+            return off;
+        }
+
+        private static async Task<byte[]> ForwardDnsWireAsync(byte[] query)
+        {
+            if (query == null || query.Length < 12) return null;
+
+            string key = Convert.ToBase64String(query, 2, query.Length - 2);
+            CachedWireResponse hit;
+            if (WireCache.TryGetValue(key, out hit) && hit.ExpiresUtc > DateTime.UtcNow)
+            {
+                byte[] cloned = (byte[])hit.Data.Clone();
+                cloned[0] = query[0];
+                cloned[1] = query[1];
+                return cloned;
+            }
+
+            string[] dohEndpoints = new[]
+            {
+                "https://1.1.1.1/dns-query",
+                "https://8.8.8.8/dns-query"
+            };
+
+            foreach (string ep in dohEndpoints)
+            {
+                try
+                {
+                    var req = (HttpWebRequest)WebRequest.Create(ep);
+                    req.Method = "POST";
+                    req.ContentType = "application/dns-message";
+                    req.Accept = "application/dns-message";
+                    req.UserAgent = BrowserUa;
+                    req.Timeout = 4000;
+                    req.ReadWriteTimeout = 4000;
+                    req.ContentLength = query.Length;
+
+                    using (Stream rs = await req.GetRequestStreamAsync().ConfigureAwait(false))
+                    {
+                        await rs.WriteAsync(query, 0, query.Length).ConfigureAwait(false);
+                    }
+
+                    using (var resp = (HttpWebResponse)(await req.GetResponseAsync().ConfigureAwait(false)))
+                    using (var ms = new MemoryStream())
+                    {
+                        Stream s = resp.GetResponseStream();
+                        if (s != null) await s.CopyToAsync(ms, 8192).ConfigureAwait(false);
+                        byte[] reply = ms.ToArray();
+                        if (reply.Length >= 12)
+                        {
+                            reply[0] = query[0];
+                            reply[1] = query[1];
+                            if (WireCache.Count > 1024) WireCache.Clear();
+                            WireCache[key] = new CachedWireResponse
+                            {
+                                Data = (byte[])reply.Clone(),
+                                ExpiresUtc = DateTime.UtcNow.AddSeconds(60)
+                            };
+                            return reply;
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            return null;
         }
 
         private static int RunQuiet(string exe, string args)
