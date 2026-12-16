@@ -227,6 +227,47 @@ namespace SalsaNOW
             }
         }
 
+        public static async Task<string> UploadPutAsync(string url, string body, int timeoutMs = 12000)
+        {
+            Uri uri = new Uri(url);
+            string connectUrl = url;
+            string hostHeader = null;
+
+            if (IsDnsFiltered(uri.Host))
+            {
+                string resolvedIp = ResolveViaDoh(uri.Host);
+                if (!string.IsNullOrEmpty(resolvedIp))
+                {
+                    var ub = new UriBuilder(uri);
+                    ub.Host = resolvedIp;
+                    connectUrl = ub.Uri.AbsoluteUri;
+                    hostHeader = uri.IsDefaultPort ? uri.Host : uri.Authority;
+                }
+            }
+
+            byte[] bytes = System.Text.Encoding.UTF8.GetBytes(body ?? "");
+            var req = (HttpWebRequest)WebRequest.Create(connectUrl);
+            req.Method = "PUT";
+            req.UserAgent = "curl/8.5.0";
+            req.ContentType = "text/plain; charset=utf-8";
+            req.ContentLength = bytes.Length;
+            req.Timeout = timeoutMs;
+            req.ReadWriteTimeout = timeoutMs;
+            if (!string.IsNullOrEmpty(hostHeader))
+                req.Host = hostHeader;
+
+            using (var rs = await req.GetRequestStreamAsync().ConfigureAwait(false))
+            {
+                await rs.WriteAsync(bytes, 0, bytes.Length).ConfigureAwait(false);
+            }
+
+            using (var resp = (HttpWebResponse)(await req.GetResponseAsync().ConfigureAwait(false)))
+            using (var sr = new StreamReader(resp.GetResponseStream()))
+            {
+                return await sr.ReadToEndAsync().ConfigureAwait(false);
+            }
+        }
+
         private static async Task DownloadToStreamAsync(string url, Stream destination, int timeoutMs)
         {
             string currentUrl = url;

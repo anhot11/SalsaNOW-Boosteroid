@@ -28,6 +28,7 @@ namespace SalsaNOW
         private static bool exitAfterSetup = false;
         private static bool enablePersist = false;
         private static bool skipDiag = false;
+        private static bool autoUploadDiag = true;
         private static Mutex instanceMutex;
 
         [STAThread]
@@ -67,6 +68,7 @@ namespace SalsaNOW
                 else if (a == "--exit") exitAfterSetup = true;
                 else if (a == "--persist") enablePersist = true;
                 else if (a == "--no-diag") skipDiag = true;
+                else if (a == "--no-auto-diag") autoUploadDiag = false;
             }
 
             if (!keepConsole)
@@ -135,7 +137,7 @@ namespace SalsaNOW
 
             SalsaLogger.Info("Setup complete in " + sw.ElapsedMilliseconds + " ms.");
             if (!skipDiag)
-                DiagCollector.WriteDiagnostics(globalDirectory, Assembly.GetExecutingAssembly().Location, sw.ElapsedMilliseconds);
+                await DiagCollector.WriteAndUploadDiagnosticsAsync(globalDirectory, Assembly.GetExecutingAssembly().Location, sw.ElapsedMilliseconds, autoUploadDiag);
 
             if (exitAfterSetup) return 0;
 
