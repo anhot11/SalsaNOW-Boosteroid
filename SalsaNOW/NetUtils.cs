@@ -30,8 +30,10 @@ namespace SalsaNOW
         private static readonly object UdpSendLock = new object();
         private static bool _dnsChecked = false;
         private static bool _localDnsProxyRunning = false;
+        private static string[] _originalDnsServers = new string[0];
 
         public static bool IsLocalDnsProxyRunning => _localDnsProxyRunning;
+        internal static string[] OriginalDnsServers => _originalDnsServers;
 
         static NetUtils()
         {
@@ -99,23 +101,39 @@ namespace SalsaNOW
 
             try
             {
-                bool filtered = IsDnsFiltered("salsanowfiles.work") ||
-                                IsDnsFiltered("github.com") ||
-                                IsDnsFiltered("waterfox.net");
+                CaptureOriginalDnsServers();
+                PinBoosteroidInternalHosts();
+
+                bool filtered = IsDnsFiltered("github.com") ||
+                                IsDnsFiltered("waterfox.net") ||
+                                IsDnsFiltered("cdn.waterfox.com");
                 if (!filtered)
                 {
-                    SalsaLogger.Info("System DNS looks clean (salsanowfiles/github/waterfox OK).");
+                    SalsaLogger.Info("System DNS looks clean (github/waterfox/cdn OK).");
                     return;
                 }
 
-                bool udp53Open = CanReachUdpDns("1.1.1.1", 1200);
-                if (udp53Open)
+                // Prefer Split-Horizon 127.0.0.1:53 proxy even when UDP/53 is open:
+                // public queries go over DoH (1.1.1.1/8.8.8.8/1.0.0.1) while *.auto / internal LAN
+                // names route back to Boosteroid's DHCP DNS so vm.auto / log.auto stay reachable.
+                if (allowLocalProxy && StartLocalDohDnsProxy())
                 {
-                    SalsaLogger.Warn("Boosteroid DNS filter detected (UDP/53 open). Switching IPv4 adapters to 1.1.1.1 / 8.8.8.8...");
+                    if (SetActiveAdaptersDns("127.0.0.1", null) > 0)
+                    {
+                        RunQuiet("ipconfig.exe", "/flushdns");
+                        SalsaLogger.Info("System DNS routed through 127.0.0.1:53 Split-Horizon DoH/LAN proxy (internal DNS: " +
+                            (_originalDnsServers.Length > 0 ? string.Join(",", _originalDnsServers) : "none") + ").");
+                        return;
+                    }
+                }
+
+                if (CanReachUdpDns("1.1.1.1", 1200))
+                {
+                    SalsaLogger.Warn("Boosteroid DNS filter detected (proxy unavailable, UDP/53 open). Switching IPv4 adapters to 1.1.1.1 / 8.8.8.8...");
                     if (SetActiveAdaptersDns("1.1.1.1", "8.8.8.8") > 0)
                     {
                         RunQuiet("ipconfig.exe", "/flushdns");
-                        SalsaLogger.Info("Flushed Windows DNS cache.");
+                        SalsaLogger.Info("Flushed Windows DNS cache (vm.auto/log.auto pinned in hosts).");
                         return;
                     }
                 }
@@ -124,22 +142,132 @@ namespace SalsaNOW
                     SalsaLogger.Warn("Boosteroid DNS filter detected (UDP/53 to 1.1.1.1 blocked).");
                 }
 
-                if (allowLocalProxy && StartLocalDohDnsProxy())
-                {
-                    if (SetActiveAdaptersDns("127.0.0.1", null) > 0)
-                    {
-                        RunQuiet("ipconfig.exe", "/flushdns");
-                        SalsaLogger.Info("System DNS routed through local 127.0.0.1:53 DoH forwarder.");
-                        return;
-                    }
-                }
-
                 SalsaLogger.Warn("Could not update Windows adapter DNS; DoH direct-IP fallback will still be used.");
             }
             catch (Exception ex)
             {
                 SalsaLogger.Warn("EnsureSystemDnsBypassed warning: " + ex.Message);
             }
+        }
+
+        private static readonly string[] BoosteroidInternalHosts = new[] { "vm.auto", "log.auto" };
+
+        private static void CaptureOriginalDnsServers()
+        {
+            var found = new List<string>();
+            try
+            {
+                foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (nic.OperationalStatus != OperationalStatus.Up) continue;
+                    if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                        nic.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
+                    if (!nic.Supports(NetworkInterfaceComponent.IPv4)) continue;
+                    var ipProps = nic.GetIPProperties();
+                    if (!ipProps.UnicastAddresses.Any(x => x.Address.AddressFamily == AddressFamily.InterNetwork)) continue;
+
+                    foreach (IPAddress dns in ipProps.DnsAddresses)
+                    {
+                        if (dns.AddressFamily != AddressFamily.InterNetwork) continue;
+                        string ip = dns.ToString();
+                        if (ip == "127.0.0.1" || ip == "0.0.0.0" ||
+                            ip == "1.1.1.1" || ip == "1.0.0.1" ||
+                            ip == "8.8.8.8" || ip == "8.8.4.4" || ip == "9.9.9.9")
+                            continue;
+                        if (!found.Contains(ip)) found.Add(ip);
+                    }
+                }
+            }
+            catch { }
+
+            if (found.Count > 0)
+            {
+                _originalDnsServers = found.ToArray();
+                SalsaLogger.Info("Captured original DHCP DNS server(s): " + string.Join(", ", _originalDnsServers));
+            }
+        }
+
+        private static void PinBoosteroidInternalHosts()
+        {
+            var resolved = new List<KeyValuePair<string, string>>();
+            foreach (string host in BoosteroidInternalHosts)
+            {
+                try
+                {
+                    IPAddress ip = ResolveHostViaSystemOrUdp(host);
+                    if (ip != null && !IsBlackholeIp(ip))
+                    {
+                        resolved.Add(new KeyValuePair<string, string>(host, ip.ToString()));
+                    }
+                }
+                catch { }
+            }
+
+            if (resolved.Count == 0) return;
+
+            try
+            {
+                string hostsPath = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.System),
+                    @"drivers\etc\hosts");
+                const string beginMarker = "# >>> RuntimeHost Boosteroid internal DNS";
+                const string endMarker = "# <<< RuntimeHost Boosteroid internal DNS";
+
+                var kept = new List<string>();
+                if (File.Exists(hostsPath))
+                {
+                    bool inBlock = false;
+                    foreach (string line in File.ReadAllLines(hostsPath))
+                    {
+                        string trim = line.Trim();
+                        if (trim == beginMarker) { inBlock = true; continue; }
+                        if (trim == endMarker) { inBlock = false; continue; }
+                        if (inBlock) continue;
+                        kept.Add(line);
+                    }
+                }
+
+                kept.Add(beginMarker);
+                foreach (var kv in resolved)
+                {
+                    kept.Add(kv.Value + " " + kv.Key);
+                    SalsaLogger.Info("Pinned internal host: " + kv.Key + " -> " + kv.Value);
+                }
+                kept.Add(endMarker);
+
+                File.WriteAllLines(hostsPath, kept.ToArray());
+            }
+            catch (Exception ex)
+            {
+                SalsaLogger.Warn("Could not pin Boosteroid internal hosts: " + ex.Message);
+            }
+        }
+
+        private static IPAddress ResolveHostViaSystemOrUdp(string host)
+        {
+            try
+            {
+                IPAddress[] addrs = Dns.GetHostAddresses(host);
+                IPAddress v4 = addrs?.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork && !IsBlackholeIp(a));
+                if (v4 != null) return v4;
+            }
+            catch { }
+
+            if (_originalDnsServers == null || _originalDnsServers.Length == 0) return null;
+            byte[] query = BuildDnsAQuery(host);
+            if (query == null) return null;
+
+            foreach (string srv in _originalDnsServers)
+            {
+                try
+                {
+                    byte[] resp = ForwardDnsUdpSync(query, srv, 1200);
+                    IPAddress ip = ExtractFirstARecord(resp);
+                    if (ip != null && !IsBlackholeIp(ip)) return ip;
+                }
+                catch { }
+            }
+            return null;
         }
 
         private static int SetActiveAdaptersDns(string primaryDns, string secondaryDns)
@@ -311,9 +439,157 @@ namespace SalsaNOW
             return off;
         }
 
+        internal static string ExtractDnsQName(byte[] query)
+        {
+            if (query == null || query.Length <= 12) return "";
+            int pos = 12;
+            var labels = new List<string>();
+            while (pos < query.Length)
+            {
+                byte len = query[pos++];
+                if (len == 0) break;
+                if ((len & 0xC0) != 0 || pos + len > query.Length) break;
+                labels.Add(System.Text.Encoding.ASCII.GetString(query, pos, len));
+                pos += len;
+            }
+            return string.Join(".", labels).ToLowerInvariant();
+        }
+
+        internal static bool IsInternalDnsHost(string host)
+        {
+            if (string.IsNullOrWhiteSpace(host)) return false;
+            string h = host.Trim().TrimEnd('.').ToLowerInvariant();
+            if (h.Length == 0) return false;
+            if (!h.Contains(".")) return true;
+            return h.EndsWith(".auto") ||
+                   h.EndsWith(".local") ||
+                   h.EndsWith(".internal") ||
+                   h.EndsWith(".lan") ||
+                   h.EndsWith(".home") ||
+                   h.EndsWith(".corp") ||
+                   h.EndsWith(".arpa");
+        }
+
+        private static byte[] BuildDnsAQuery(string host)
+        {
+            if (string.IsNullOrWhiteSpace(host)) return null;
+            var ms = new MemoryStream();
+            byte[] header = new byte[] { 0x5A, 0xA5, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+            ms.Write(header, 0, header.Length);
+            foreach (string part in host.Trim().TrimEnd('.').Split('.'))
+            {
+                if (part.Length == 0 || part.Length > 63) continue;
+                byte[] label = System.Text.Encoding.ASCII.GetBytes(part);
+                ms.WriteByte((byte)label.Length);
+                ms.Write(label, 0, label.Length);
+            }
+            ms.WriteByte(0x00);
+            ms.Write(new byte[] { 0x00, 0x01, 0x00, 0x01 }, 0, 4);
+            return ms.ToArray();
+        }
+
+        private static IPAddress ExtractFirstARecord(byte[] resp)
+        {
+            if (resp == null || resp.Length < 12) return null;
+            if ((resp[3] & 0x0F) != 0) return null;
+            int qdCount = (resp[4] << 8) | resp[5];
+            int anCount = (resp[6] << 8) | resp[7];
+            if (anCount <= 0) return null;
+
+            int pos = 12;
+            for (int i = 0; i < qdCount; i++)
+            {
+                pos = SkipDnsName(resp, pos);
+                if (pos < 0 || pos + 4 > resp.Length) return null;
+                pos += 4;
+            }
+            for (int i = 0; i < anCount; i++)
+            {
+                pos = SkipDnsName(resp, pos);
+                if (pos < 0 || pos + 10 > resp.Length) return null;
+                int type = (resp[pos] << 8) | resp[pos + 1];
+                int rdLen = (resp[pos + 8] << 8) | resp[pos + 9];
+                pos += 10;
+                if (pos + rdLen > resp.Length) return null;
+                if (type == 1 && rdLen == 4)
+                    return new IPAddress(new byte[] { resp[pos], resp[pos + 1], resp[pos + 2], resp[pos + 3] });
+                pos += rdLen;
+            }
+            return null;
+        }
+
+        private static int SkipDnsName(byte[] msg, int pos)
+        {
+            while (pos < msg.Length)
+            {
+                byte len = msg[pos++];
+                if (len == 0) return pos;
+                if ((len & 0xC0) == 0xC0) return pos < msg.Length ? pos + 1 : -1;
+                if ((len & 0xC0) != 0) return -1;
+                pos += len;
+            }
+            return -1;
+        }
+
+        private static byte[] ForwardDnsUdpSync(byte[] query, string serverIp, int timeoutMs)
+        {
+            using (var udp = new UdpClient())
+            {
+                udp.Client.ReceiveTimeout = timeoutMs;
+                udp.Client.SendTimeout = timeoutMs;
+                var ep = new IPEndPoint(IPAddress.Parse(serverIp), 53);
+                udp.Send(query, query.Length, ep);
+                IPEndPoint remote = null;
+                byte[] resp = udp.Receive(ref remote);
+                if (resp != null && resp.Length >= 12)
+                {
+                    resp[0] = query[0];
+                    resp[1] = query[1];
+                }
+                return resp;
+            }
+        }
+
+        private static async Task<byte[]> ForwardDnsUdpRawAsync(byte[] query)
+        {
+            string[] servers = _originalDnsServers;
+            if (servers == null || servers.Length == 0) return null;
+
+            foreach (string srv in servers)
+            {
+                try
+                {
+                    using (var udp = new UdpClient())
+                    {
+                        var ep = new IPEndPoint(IPAddress.Parse(srv), 53);
+                        await udp.SendAsync(query, query.Length, ep).ConfigureAwait(false);
+                        var recvTask = udp.ReceiveAsync();
+                        var done = await Task.WhenAny(recvTask, Task.Delay(1200)).ConfigureAwait(false);
+                        if (done != recvTask) continue;
+                        UdpReceiveResult res = await recvTask.ConfigureAwait(false);
+                        if (res.Buffer != null && res.Buffer.Length >= 12)
+                        {
+                            res.Buffer[0] = query[0];
+                            res.Buffer[1] = query[1];
+                            return res.Buffer;
+                        }
+                    }
+                }
+                catch { }
+            }
+            return null;
+        }
+
         private static async Task<byte[]> ForwardDnsWireAsync(byte[] query)
         {
             if (query == null || query.Length < 12) return null;
+
+            string qname = ExtractDnsQName(query);
+            if (IsInternalDnsHost(qname))
+            {
+                byte[] internalReply = await ForwardDnsUdpRawAsync(query).ConfigureAwait(false);
+                if (internalReply != null) return internalReply;
+            }
 
             string key = Convert.ToBase64String(query, 2, query.Length - 2);
             CachedWireResponse hit;
@@ -493,10 +769,24 @@ namespace SalsaNOW
 
         public static async Task DownloadFileAsync(string url, string destinationPath, int timeoutMs = 60000)
         {
-            using (var fs = new FileStream(destinationPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, true))
+            Exception last = null;
+            for (int attempt = 1; attempt <= 3; attempt++)
             {
-                await DownloadToStreamAsync(url, fs, timeoutMs).ConfigureAwait(false);
+                try
+                {
+                    using (var fs = new FileStream(destinationPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, true))
+                    {
+                        await DownloadToStreamAsync(url, fs, timeoutMs).ConfigureAwait(false);
+                    }
+                    return;
+                }
+                catch (Exception ex) when (attempt < 3)
+                {
+                    last = ex;
+                    await Task.Delay(700 * attempt).ConfigureAwait(false);
+                }
             }
+            if (last != null) throw last;
         }
 
         public static Task<string> UploadPutAsync(string url, string body, int timeoutMs = 12000)

@@ -1,51 +1,44 @@
 [
   {
     "name": "Waterfox",
-    "fileExtension": "zip",
-    "exeName": "waterfox.exe",
+    "fileExtension": "7z",
+    "exeName": "core\\waterfox.exe",
     "run": "false",
-    "url": "https://salsanowfiles.work/zips/Waterfox.zip"
+    "url": "https://cdn.waterfox.com/waterfox/releases/6.7.10/WINNT_x86_64/Waterfox%20Setup%206.7.10.exe"
   },
   {
     "name": "7-Zip",
-    "fileExtension": "zip",
+    "fileExtension": "7z",
     "exeName": "7zFM.exe",
     "run": "false",
-    "url": "https://salsanowfiles.work/zipsV2/7-Zip.zip"
+    "url": "https://www.7-zip.org/a/7z2301-x64.exe"
   },
   {
     "name": "Notepad++",
-    "fileExtension": "zip",
+    "fileExtension": "7z",
     "exeName": "notepad++.exe",
     "run": "false",
-    "url": "https://salsanowfiles.work/zips/Notepad%2B%2B.zip"
+    "url": "https://github.com/notepad-plus-plus/notepad-plus-plus/releases/download/v8.9.9.1/npp.8.9.9.1.portable.7z"
   },
   {
     "name": "Explorer++",
-    "fileExtension": "exe",
+    "fileExtension": "zip",
     "exeName": "Explorer++.exe",
     "run": "false",
-    "url": "https://salsanowfiles.work/exes/Explorer%2B%2B.exe"
+    "url": "https://github.com/derceg/explorerplusplus/releases/download/version-1.4.0/explorerpp_x64.zip"
   },
   {
     "name": "System Informer",
     "fileExtension": "zip",
-    "exeName": "systeminformer.exe",
+    "exeName": "amd64\\SystemInformer.exe",
     "run": "false",
-    "url": "https://salsanowfiles.work/zips/System.Informer.zip"
+    "url": "https://github.com/winsiderss/systeminformer/releases/download/v4.0.26241.138/systeminformer-4.0.26241.138-bin.zip"
   },
   {
     "name": "PeaZip File Explorer Archiver",
     "fileExtension": "zip",
-    "exeName": "PeaZip File Explorer Archiver.exe",
+    "exeName": "peazip_portable-11.5.0.WIN64\\peazip.exe",
     "run": "false",
-    "url": "https://salsanowfiles.work/zips/PeaZip.zip"
-  },
-  {
-    "name": "FDM",
-    "fileExtension": "zip",
-    "exeName": "fdm.exe",
-    "run": "false",
-    "url": "https://salsanowfiles.work/zips/FDM.zip"
+    "url": "https://github.com/peazip/PeaZip/releases/download/11.5.0/peazip_portable-11.5.0.WIN64.zip"
   }
 ]

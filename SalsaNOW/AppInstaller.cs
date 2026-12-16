@@ -14,11 +14,9 @@ namespace SalsaNOW
 {
     internal static class AppInstaller
     {
-        private static readonly string[] RemoteAppUrls = new[]
-        {
-            "https://salsanowfiles.work/jsons/appsV2.json",
-            "https://salsanowfiles.work/jsons/apps.json"
-        };
+        private const string SevenZrUrl = "https://www.7-zip.org/a/7zr.exe";
+        private static readonly SemaphoreSlim SevenZrLock = new SemaphoreSlim(1, 1);
+        private static readonly string[] RemoteAppUrls = new string[0];
 
         // Parallel installation of user-defined apps from local/embedded (or optional remote) JSON sources
         public static async Task AppsInstallAsync(string globalDirectory, string customAppsJsonPath, bool useRemoteApps = false)
@@ -111,6 +109,7 @@ namespace SalsaNOW
                     string appZipExe = Path.Combine(appDir, app.exeName);
 
                     bool isZip = string.Equals(app.fileExtension, "zip", StringComparison.OrdinalIgnoreCase);
+                    bool is7z = string.Equals(app.fileExtension, "7z", StringComparison.OrdinalIgnoreCase);
                     bool isExe = string.Equals(app.fileExtension, "exe", StringComparison.OrdinalIgnoreCase);
 
                     if (isExe)
@@ -132,7 +131,7 @@ namespace SalsaNOW
                         CreateShortcut(app.name, desktopPath, appExePath, globalDirectory);
                         if (app.run == "true") Process.Start(appExePath);
                     }
-                    else if (isZip)
+                    else if (isZip || is7z)
                     {
                         if (!Directory.Exists(appDir) || !File.Exists(appZipExe))
                         {
@@ -141,10 +140,32 @@ namespace SalsaNOW
                             {
                                 try { Directory.Delete(appDir, true); } catch { }
                             }
-                            string zipPath = appDir + ".zip";
-                            await NetUtils.DownloadFileAsync(app.url, zipPath, 180000);
-                            ZipFile.ExtractToDirectory(zipPath, appDir);
-                            if (File.Exists(zipPath)) File.Delete(zipPath);
+                            string urlExt = null;
+                            try { urlExt = Path.GetExtension(new Uri(app.url).AbsolutePath); } catch { }
+                            string ext = !string.IsNullOrEmpty(urlExt) ? urlExt : (isZip ? ".zip" : ".7z");
+                            string archPath = appDir + ext;
+                            try
+                            {
+                                await NetUtils.DownloadFileAsync(app.url, archPath, 180000);
+                                if (isZip)
+                                {
+                                    ZipFile.ExtractToDirectory(archPath, appDir);
+                                }
+                                else
+                                {
+                                    string sevenZr = await EnsureSevenZrAsync(globalDirectory);
+                                    ExtractWithSevenZr(sevenZr, archPath, appDir);
+                                }
+                            }
+                            finally
+                            {
+                                if (File.Exists(archPath))
+                                {
+                                    try { File.Delete(archPath); } catch { }
+                                }
+                            }
+                            if (!File.Exists(appZipExe))
+                                throw new FileNotFoundException("Expected executable not found after extract: " + appZipExe);
                             SalsaLogger.Info("Installed " + app.name + ".");
                         }
                         else
@@ -152,9 +173,10 @@ namespace SalsaNOW
                             SalsaLogger.Info(app.name + " already exists. Skipping download.");
                         }
 
-                        CreateShortcut(app.name, desktopPath, appZipExe, Path.GetDirectoryName(appZipExe));
+                        string binDir = Path.GetDirectoryName(appZipExe);
+                        CreateShortcut(app.name, desktopPath, appZipExe, binDir);
                         if (string.Equals(app.name, "Waterfox", StringComparison.OrdinalIgnoreCase))
-                            ConfigureWaterfoxDoh(appDir);
+                            ConfigureWaterfoxDoh(binDir);
                         if (app.run == "true") Process.Start(appZipExe);
                     }
                 }
@@ -162,6 +184,57 @@ namespace SalsaNOW
             })).ToList();
 
             await Task.WhenAll(tasks);
+        }
+
+        private static async Task<string> EnsureSevenZrAsync(string globalDirectory)
+        {
+            string sevenZr = Path.Combine(globalDirectory, "7zr.exe");
+            await SevenZrLock.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (!File.Exists(sevenZr) || new FileInfo(sevenZr).Length < 100000)
+                {
+                    Directory.CreateDirectory(globalDirectory);
+                    string tmp = sevenZr + ".download";
+                    SalsaLogger.Info("Downloading 7zr extractor...");
+                    await NetUtils.DownloadFileAsync(SevenZrUrl, tmp, 60000).ConfigureAwait(false);
+                    if (File.Exists(sevenZr)) File.Delete(sevenZr);
+                    File.Move(tmp, sevenZr);
+                }
+                return sevenZr;
+            }
+            finally
+            {
+                SevenZrLock.Release();
+            }
+        }
+
+        private static void ExtractWithSevenZr(string sevenZrPath, string archivePath, string destDir)
+        {
+            Directory.CreateDirectory(destDir);
+            var psi = new ProcessStartInfo(sevenZrPath, "x \"" + archivePath + "\" -o\"" + destDir + "\" -y")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                WindowStyle = ProcessWindowStyle.Hidden,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            using (var p = Process.Start(psi))
+            {
+                if (p == null) throw new InvalidOperationException("Failed to start 7zr.exe");
+                var outTask = p.StandardOutput.ReadToEndAsync();
+                var errTask = p.StandardError.ReadToEndAsync();
+                if (!p.WaitForExit(180000))
+                {
+                    try { p.Kill(); } catch { }
+                    throw new TimeoutException("7zr timed out extracting " + Path.GetFileName(archivePath));
+                }
+                string err = errTask.GetAwaiter().GetResult();
+                outTask.GetAwaiter().GetResult();
+                if (p.ExitCode != 0)
+                    throw new InvalidOperationException("7zr exit " + p.ExitCode + (string.IsNullOrWhiteSpace(err) ? "" : ": " + err.Trim()));
+            }
         }
 
         // Generates Windows shortcuts, deleting existing dead shortcuts first to ensure proper VM binding

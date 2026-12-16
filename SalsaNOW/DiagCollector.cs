@@ -818,7 +818,7 @@ namespace SalsaNOW
                 catch { }
             }
 
-            foreach (string host in new[] { "salsanowfiles.work", "github.com", "api.github.com", "waterfox.net", "sendit.sh", "ntfy.sh" })
+            foreach (string host in new[] { "vm.auto", "log.auto", "github.com", "api.github.com", "cdn.waterfox.com", "www.7-zip.org", "ntfy.sh" })
             {
                 try
                 {
