@@ -1,0 +1,9 @@
+.tools/
+dist/
+SalsaNOWData/
+*.log
+*.user
+*.suo
+bin/
+obj/
+packages/

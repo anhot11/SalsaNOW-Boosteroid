@@ -1,0 +1,43 @@
+name: Build SalsaNOW Boosteroid
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build SalsaNOW.exe
+        shell: pwsh
+        run: |
+          .\build.ps1
+          Test-Path .\dist\SalsaNOW.exe
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SalsaNOW-Boosteroid
+          path: |
+            dist/SalsaNOW.exe
+            dist/apps-boosteroid.json
+
+      - name: Publish Latest Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "latest"
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag .\dist\SalsaNOW.exe .\dist\apps-boosteroid.json --title "SalsaNOW Boosteroid (Latest)" --notes "Automated build from main (${{ github.sha }})"
+          } else {
+            gh release upload $tag .\dist\SalsaNOW.exe .\dist\apps-boosteroid.json --clobber
+          }

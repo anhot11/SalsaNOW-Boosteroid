@@ -1,0 +1,51 @@
+[
+  {
+    "name": "Waterfox",
+    "fileExtension": "zip",
+    "exeName": "waterfox.exe",
+    "run": "false",
+    "url": "https://salsanowfiles.work/zips/Waterfox.zip"
+  },
+  {
+    "name": "7-Zip",
+    "fileExtension": "zip",
+    "exeName": "7zFM.exe",
+    "run": "false",
+    "url": "https://salsanowfiles.work/zipsV2/7-Zip.zip"
+  },
+  {
+    "name": "Notepad++",
+    "fileExtension": "zip",
+    "exeName": "notepad++.exe",
+    "run": "false",
+    "url": "https://salsanowfiles.work/zips/Notepad%2B%2B.zip"
+  },
+  {
+    "name": "Explorer++",
+    "fileExtension": "exe",
+    "exeName": "Explorer++.exe",
+    "run": "false",
+    "url": "https://salsanowfiles.work/exes/Explorer%2B%2B.exe"
+  },
+  {
+    "name": "System Informer",
+    "fileExtension": "zip",
+    "exeName": "systeminformer.exe",
+    "run": "false",
+    "url": "https://salsanowfiles.work/zips/System.Informer.zip"
+  },
+  {
+    "name": "PeaZip File Explorer Archiver",
+    "fileExtension": "zip",
+    "exeName": "PeaZip File Explorer Archiver.exe",
+    "run": "false",
+    "url": "https://salsanowfiles.work/zips/PeaZip.zip"
+  },
+  {
+    "name": "FDM",
+    "fileExtension": "zip",
+    "exeName": "fdm.exe",
+    "run": "false",
+    "url": "https://salsanowfiles.work/zips/FDM.zip"
+  }
+]
