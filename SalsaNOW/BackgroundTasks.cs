@@ -20,14 +20,21 @@ namespace SalsaNOW
     {
         // Fast Boosteroid preparation: disable telemetry/launcher helpers, clean Boosteroid logs,
         // reset policy/registry, and restart Explorer without blocking on gpupdate.
-        public static async Task PrepareBoosteroidAsync(CancellationToken token, bool suspendVmAgents, bool setWallpaper)
+        public static async Task PrepareBoosteroidAsync(
+            CancellationToken token,
+            bool suspendVmAgents,
+            bool setWallpaper,
+            bool runCleanup = true,
+            bool closeHandles = true,
+            bool resetExplorer = true)
         {
-            await Task.Run(() => DisableSecurityAndCleanup(token, suspendVmAgents), token);
+            if (runCleanup)
+                await Task.Run(() => DisableSecurityAndCleanup(token, suspendVmAgents, closeHandles), token);
             if (token.IsCancellationRequested) return;
-            await ResetPoliciesAndExplorerAsync(token, setWallpaper);
+            await ResetPoliciesAndExplorerAsync(token, setWallpaper, resetExplorer);
         }
 
-        static void DisableSecurityAndCleanup(CancellationToken token, bool suspendVmAgents)
+        static void DisableSecurityAndCleanup(CancellationToken token, bool suspendVmAgents, bool closeHandles)
         {
             if (token.IsCancellationRequested) return;
             try
@@ -46,24 +53,33 @@ namespace SalsaNOW
                     if (n > 0) SalsaLogger.Info(name + ".exe suspended (" + n + ").");
                 }
 
-                // Close handles in LaunchersHelper.exe and filebeat.exe if accessible.
-                int lh = NativeMethods.CloseAllHandlesForProcessName("LaunchersHelper");
-                if (lh > 0) SalsaLogger.Info("Closed " + lh + " handle(s) in LaunchersHelper.exe.");
-
-                int fb = NativeMethods.CloseAllHandlesForProcessName("filebeat");
-                if (fb > 0) SalsaLogger.Info("Closed " + fb + " handle(s) in filebeat.exe.");
-
-                // Remove Boosteroid logs/folders across dynamic profile and known telemetry directories.
                 var userBases = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 string prof = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
                 if (!string.IsNullOrEmpty(prof)) userBases.Add(prof);
                 userBases.Add(@"C:\Users\user");
 
+                var lockPaths = new List<string> { @"C:\ProgramData\filebeat" };
+                foreach (string b in userBases)
+                {
+                    lockPaths.Add(Path.Combine(b, "boosteroid-experience"));
+                    lockPaths.Add(Path.Combine(b, "boosteroid-conf"));
+                }
+
+                // Close ONLY disk file handles under Boosteroid/filebeat folders to prevent WerFault crashes in LaunchersHelper.
+                if (closeHandles)
+                {
+                    int lh = NativeMethods.CloseFileHandlesUnderPaths("LaunchersHelper", lockPaths);
+                    if (lh > 0) SalsaLogger.Info("Closed " + lh + " disk file handle(s) in LaunchersHelper.exe.");
+
+                    int fb = NativeMethods.CloseFileHandlesUnderPaths("filebeat", lockPaths);
+                    if (fb > 0) SalsaLogger.Info("Closed " + fb + " disk file handle(s) in filebeat.exe.");
+                }
+
                 foreach (string b in userBases)
                 {
                     string expDir = Path.Combine(b, "boosteroid-experience");
                     DeleteFolderWithFallback(expDir);
-                    if (Directory.Exists(expDir))
+                    if (Directory.Exists(expDir) && closeHandles)
                     {
                         foreach (var p in Process.GetProcessesByName("LaunchersHelper"))
                         {
@@ -402,109 +418,112 @@ namespace SalsaNOW
             }
         }
 
-        public static async Task ResetPoliciesAndExplorerAsync(CancellationToken token, bool setWallpaper)
+        public static async Task ResetPoliciesAndExplorerAsync(CancellationToken token, bool setWallpaper, bool resetExplorer = true)
         {
             await Task.Run(() =>
             {
-                try
+                if (resetExplorer)
                 {
-                    string sys32 = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32");
-                    foreach (string name in new[] { "GroupPolicy", "GroupPolicyUsers" })
+                    try
                     {
-                        string dir = Path.Combine(sys32, name);
-                        try
+                        string sys32 = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32");
+                        foreach (string name in new[] { "GroupPolicy", "GroupPolicyUsers" })
                         {
-                            if (Directory.Exists(dir))
-                                Directory.Delete(dir, true);
-                        }
-                        catch { }
-                    }
-                    SalsaLogger.Info("Removed Local Group Policy cache folders.");
-
-                    // Run gpupdate asynchronously so it does not stall Explorer restart.
-                    string gpupdate = Path.Combine(sys32, "gpupdate.exe");
-                    if (File.Exists(gpupdate))
-                    {
-                        try
-                        {
-                            Process.Start(new ProcessStartInfo
+                            string dir = Path.Combine(sys32, name);
+                            try
                             {
-                                FileName = gpupdate,
-                                Arguments = "/force",
-                                UseShellExecute = false,
-                                CreateNoWindow = true,
-                                WindowStyle = ProcessWindowStyle.Hidden
-                            });
+                                if (Directory.Exists(dir))
+                                    Directory.Delete(dir, true);
+                            }
+                            catch { }
                         }
-                        catch { }
-                    }
-                }
-                catch (Exception ex)
-                {
-                    SalsaLogger.Warn("Group Policy reset warning: " + ex.Message);
-                }
+                        SalsaLogger.Info("Removed Local Group Policy cache folders.");
 
-                if (token.IsCancellationRequested) return;
-
-                FixWinlogonRegistry();
-
-                try
-                {
-                    const string explorerAdvanced = @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
-                    using (var adv = Registry.CurrentUser.CreateSubKey(explorerAdvanced, true))
-                    {
-                        if (adv != null)
+                        // Run gpupdate asynchronously so it does not stall Explorer restart.
+                        string gpupdate = Path.Combine(sys32, "gpupdate.exe");
+                        if (File.Exists(gpupdate))
                         {
-                            adv.SetValue("TaskbarAutoHide", 0, RegistryValueKind.DWord);
-                            adv.SetValue("TaskbarAutoHideInTabletMode", 0, RegistryValueKind.DWord);
+                            try
+                            {
+                                Process.Start(new ProcessStartInfo
+                                {
+                                    FileName = gpupdate,
+                                    Arguments = "/force",
+                                    UseShellExecute = false,
+                                    CreateNoWindow = true,
+                                    WindowStyle = ProcessWindowStyle.Hidden
+                                });
+                            }
+                            catch { }
                         }
                     }
-
-                    byte hideOffByte = GetStuckRectsAlwaysShowByte();
-                    TryPatchStuckRectsSettings(@"Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects3", hideOffByte);
-                    TryPatchStuckRectsSettings(@"Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects2", hideOffByte);
-
-                    SalsaLogger.Info("Taskbar: Advanced DWORDs + StuckRects Settings[8]=0x" + hideOffByte.ToString("X2"));
-                }
-                catch (Exception ex)
-                {
-                    SalsaLogger.Error("Failed to apply taskbar visibility registry: " + ex.Message);
-                }
-
-                if (token.IsCancellationRequested) return;
-
-                string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-                string explorerPath = Path.Combine(winDir, "explorer.exe");
-                if (!File.Exists(explorerPath))
-                    explorerPath = Path.Combine(Environment.GetEnvironmentVariable("SystemRoot") ?? @"C:\Windows", "explorer.exe");
-
-                try
-                {
-                    foreach (var process in Process.GetProcessesByName("explorer"))
+                    catch (Exception ex)
                     {
-                        try { process.Kill(); process.WaitForExit(3000); } catch { }
+                        SalsaLogger.Warn("Group Policy reset warning: " + ex.Message);
                     }
-                    SalsaLogger.Info("Terminated explorer.exe.");
-                }
-                catch (Exception ex) { SalsaLogger.Error("Failed to terminate explorer.exe: " + ex.Message); }
 
-                Thread.Sleep(250);
-                if (token.IsCancellationRequested) return;
+                    if (token.IsCancellationRequested) return;
 
-                try
-                {
-                    Process.Start(new ProcessStartInfo
+                    FixWinlogonRegistry();
+
+                    try
                     {
-                        FileName = explorerPath,
-                        WorkingDirectory = winDir,
-                        UseShellExecute = true
-                    });
-                    SalsaLogger.Info("Restarted explorer.exe.");
+                        const string explorerAdvanced = @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
+                        using (var adv = Registry.CurrentUser.CreateSubKey(explorerAdvanced, true))
+                        {
+                            if (adv != null)
+                            {
+                                adv.SetValue("TaskbarAutoHide", 0, RegistryValueKind.DWord);
+                                adv.SetValue("TaskbarAutoHideInTabletMode", 0, RegistryValueKind.DWord);
+                            }
+                        }
+
+                        byte hideOffByte = GetStuckRectsAlwaysShowByte();
+                        TryPatchStuckRectsSettings(@"Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects3", hideOffByte);
+                        TryPatchStuckRectsSettings(@"Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects2", hideOffByte);
+
+                        SalsaLogger.Info("Taskbar: Advanced DWORDs + StuckRects Settings[8]=0x" + hideOffByte.ToString("X2"));
+                    }
+                    catch (Exception ex)
+                    {
+                        SalsaLogger.Error("Failed to apply taskbar visibility registry: " + ex.Message);
+                    }
+
+                    if (token.IsCancellationRequested) return;
+
+                    string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+                    string explorerPath = Path.Combine(winDir, "explorer.exe");
+                    if (!File.Exists(explorerPath))
+                        explorerPath = Path.Combine(Environment.GetEnvironmentVariable("SystemRoot") ?? @"C:\Windows", "explorer.exe");
+
+                    try
+                    {
+                        foreach (var process in Process.GetProcessesByName("explorer"))
+                        {
+                            try { process.Kill(); process.WaitForExit(3000); } catch { }
+                        }
+                        SalsaLogger.Info("Terminated explorer.exe.");
+                    }
+                    catch (Exception ex) { SalsaLogger.Error("Failed to terminate explorer.exe: " + ex.Message); }
+
+                    Thread.Sleep(250);
+                    if (token.IsCancellationRequested) return;
+
+                    try
+                    {
+                        Process.Start(new ProcessStartInfo
+                        {
+                            FileName = explorerPath,
+                            WorkingDirectory = winDir,
+                            UseShellExecute = true
+                        });
+                        SalsaLogger.Info("Restarted explorer.exe.");
+                    }
+                    catch (Exception ex) { SalsaLogger.Error("Failed to restart explorer.exe: " + ex.Message); }
                 }
-                catch (Exception ex) { SalsaLogger.Error("Failed to restart explorer.exe: " + ex.Message); }
 
                 if (!setWallpaper || token.IsCancellationRequested) return;
-                Thread.Sleep(500);
+                Thread.Sleep(300);
                 if (token.IsCancellationRequested) return;
 
                 try

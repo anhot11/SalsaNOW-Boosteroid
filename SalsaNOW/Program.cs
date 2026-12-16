@@ -1,7 +1,9 @@
-﻿using System;
+﻿using Microsoft.Win32;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Reflection;
 using System.Threading;
@@ -29,8 +31,15 @@ namespace SalsaNOW
         private static bool enablePersist = false;
         private static bool skipDiag = false;
         private static bool autoUploadDiag = true;
+        private static bool diagOnly = false;
+        private static bool noCleanup = false;
+        private static bool noHandleClose = false;
+        private static bool keepAlive = false;
+        private static bool snapshotNow = false;
         private static string diagHookUrl = null;
+        private static string activeFlagsSummary = "";
         private static Mutex instanceMutex;
+        private static int closingSent = 0;
 
         [STAThread]
         static int Main(string[] args)
@@ -50,12 +59,14 @@ namespace SalsaNOW
         static async Task<int> MainAsync(string[] args)
         {
             Console.Title = "";
+            var flags = new List<string>();
 
             for (int i = 0; i < args.Length; i++)
             {
                 string a = args[i];
-                if ((a == "--apps-json" || a == "-a") && i + 1 < args.Length) { customAppsJsonPath = args[++i]; }
-                else if ((a == "--dir" || a == "-d") && i + 1 < args.Length) { customDirectory = args[++i]; }
+                flags.Add(a);
+                if ((a == "--apps-json" || a == "-a") && i + 1 < args.Length) { customAppsJsonPath = args[++i]; flags.Add(customAppsJsonPath); }
+                else if ((a == "--dir" || a == "-d") && i + 1 < args.Length) { customDirectory = args[++i]; flags.Add(customDirectory); }
                 else if (a == "--force" || a == "-f") forceMode = true;
                 else if (a == "--no-explorer") skipExplorerReset = true;
                 else if (a == "--no-apps") skipApps = true;
@@ -70,10 +81,16 @@ namespace SalsaNOW
                 else if (a == "--persist") enablePersist = true;
                 else if (a == "--no-diag") skipDiag = true;
                 else if (a == "--no-auto-diag") autoUploadDiag = false;
+                else if (a == "--diag-only") diagOnly = true;
+                else if (a == "--no-cleanup") noCleanup = true;
+                else if (a == "--no-handle-close") noHandleClose = true;
+                else if (a == "--keep-alive") keepAlive = true;
+                else if (a == "--snapshot-now") snapshotNow = true;
                 else if (a == "--diag-hook" && i + 1 < args.Length) { diagHookUrl = args[++i]; }
             }
+            activeFlagsSummary = string.Join(" ", flags);
 
-            if (!keepConsole)
+            if (!keepConsole && !snapshotNow)
             {
                 try { NativeMethods.ShowWindow(NativeMethods.GetConsoleWindow(), NativeMethods.SW_HIDE); } catch { }
             }
@@ -83,6 +100,18 @@ namespace SalsaNOW
             ServicePointManager.DefaultConnectionLimit = 32;
             ServicePointManager.Expect100Continue = false;
             ServicePointManager.UseNagleAlgorithm = false;
+
+            string exeLoc = Assembly.GetExecutingAssembly().Location;
+
+            if (snapshotNow)
+            {
+                globalDirectory = ResolveGlobalDirectory();
+                Directory.CreateDirectory(globalDirectory);
+                SalsaLogger.Initialize(globalDirectory, writeDiskLog);
+                SalsaLogger.Info("Manual snapshot requested.");
+                await DiagCollector.WriteAndUploadDiagnosticsAsync(globalDirectory, exeLoc, 0, true, "manual", diagHookUrl, activeFlagsSummary);
+                return 0;
+            }
 
             bool isBoosteroid = DetectBoosteroid();
             if (!isBoosteroid && !forceMode)
@@ -99,31 +128,55 @@ namespace SalsaNOW
                 return 0;
             }
 
+            HookSessionShutdownEvents();
+            if (keepAlive)
+                NativeMethods.SetKeepDisplayAwake(true);
+
             var sw = Stopwatch.StartNew();
-            Startup();
 
-            Task prepTask = !skipExplorerReset
-                ? BackgroundTasks.PrepareBoosteroidAsync(cts.Token, suspendVmAgents, setWallpaper)
-                : Task.Run(async () =>
-                {
-                    await BackgroundTasks.CloseHandlesLaunchersHelper(cts.Token);
-                    await BackgroundTasks.CleanlogsLauncherHelper(cts.Token);
-                });
+            globalDirectory = ResolveGlobalDirectory();
+            Directory.CreateDirectory(globalDirectory);
+            SalsaLogger.Initialize(globalDirectory, writeDiskLog);
+            SalsaLogger.Info("Runtime started. Data directory: " + globalDirectory + " | Flags: " + (string.IsNullOrEmpty(activeFlagsSummary) ? "(default)" : activeFlagsSummary));
 
-            Task appsTask = !skipApps
+            // Capture pure pre-modification VM/Boosteroid/Steam/DNS snapshot BEFORE touching anything!
+            string preReport = !skipDiag
+                ? DiagCollector.BuildReport(globalDirectory, exeLoc, 0, "pre", activeFlagsSummary)
+                : null;
+
+            if (!diagOnly && !skipDnsFix)
+                NetUtils.EnsureSystemDnsBypassed(!exitAfterSetup);
+
+            Task preUploadTask = (!skipDiag && preReport != null)
+                ? DiagCollector.UploadReportAsync(globalDirectory, preReport, sw.ElapsedMilliseconds, autoUploadDiag, "pre", diagHookUrl)
+                : Task.CompletedTask;
+
+            Task prepTask = !diagOnly
+                ? BackgroundTasks.PrepareBoosteroidAsync(
+                    cts.Token,
+                    suspendVmAgents,
+                    setWallpaper,
+                    runCleanup: !noCleanup,
+                    closeHandles: !noHandleClose,
+                    resetExplorer: !skipExplorerReset)
+                : Task.CompletedTask;
+
+            Task appsTask = (!diagOnly && !skipApps)
                 ? InstallAppsSafeAsync()
                 : Task.CompletedTask;
 
-            await Task.WhenAll(prepTask, appsTask);
+            await Task.WhenAll(prepTask, appsTask, preUploadTask);
             sw.Stop();
 
-            if (enablePersist && !exitAfterSetup)
+            WriteTestSuiteLaunchers(exeLoc);
+
+            if (!diagOnly && enablePersist && !exitAfterSetup)
             {
                 _ = BackgroundTasks.StartLightweightPersistAsync(globalDirectory, cts.Token);
             }
 
             string batch = Path.Combine(globalDirectory, "StartupBatch.bat");
-            if (File.Exists(batch))
+            if (!diagOnly && File.Exists(batch))
             {
                 try
                 {
@@ -140,19 +193,10 @@ namespace SalsaNOW
             SalsaLogger.Info("Setup complete in " + sw.ElapsedMilliseconds + " ms.");
             if (!skipDiag)
             {
-                string exeLoc = Assembly.GetExecutingAssembly().Location;
-                await DiagCollector.WriteAndUploadDiagnosticsAsync(globalDirectory, exeLoc, sw.ElapsedMilliseconds, autoUploadDiag, "boot", diagHookUrl);
+                await DiagCollector.WriteAndUploadDiagnosticsAsync(globalDirectory, exeLoc, sw.ElapsedMilliseconds, autoUploadDiag, "boot", diagHookUrl, activeFlagsSummary);
                 if (!exitAfterSetup && autoUploadDiag)
                 {
-                    _ = Task.Run(async () =>
-                    {
-                        try
-                        {
-                            await Task.Delay(45000, cts.Token);
-                            await DiagCollector.WriteAndUploadDiagnosticsAsync(globalDirectory, exeLoc, sw.ElapsedMilliseconds + 45000, true, "t45s", diagHookUrl);
-                        }
-                        catch { }
-                    });
+                    StartPeriodicTelemetry(exeLoc, sw.ElapsedMilliseconds);
                 }
             }
 
@@ -170,6 +214,7 @@ namespace SalsaNOW
                         hostForm.StartPosition = FormStartPosition.Manual;
                         hostForm.Location = new System.Drawing.Point(-32000, -32000);
                         hostForm.Size = new System.Drawing.Size(1, 1);
+                        hostForm.FormClosing += (s, e) => SendClosingTelemetry("FormClosing:" + e.CloseReason);
                         Application.Run(hostForm);
                     }
                     return 0;
@@ -179,6 +224,92 @@ namespace SalsaNOW
 
             try { await Task.Delay(Timeout.Infinite, cts.Token); } catch (TaskCanceledException) { }
             return 0;
+        }
+
+        static void StartPeriodicTelemetry(string exeLoc, long baseMs)
+        {
+            var stages = new[]
+            {
+                Tuple.Create(45000, "t45s"),
+                Tuple.Create(135000, "t3m"),
+                Tuple.Create(240000, "t7m"),
+                Tuple.Create(300000, "t12m")
+            };
+
+            _ = Task.Run(async () =>
+            {
+                long acc = baseMs;
+                foreach (var st in stages)
+                {
+                    try
+                    {
+                        await Task.Delay(st.Item1, cts.Token);
+                        acc += st.Item1;
+                        await DiagCollector.WriteAndUploadDiagnosticsAsync(globalDirectory, exeLoc, acc, true, st.Item2, diagHookUrl, activeFlagsSummary);
+                    }
+                    catch (TaskCanceledException) { break; }
+                    catch { }
+                }
+            });
+        }
+
+        static void HookSessionShutdownEvents()
+        {
+            try
+            {
+                SystemEvents.SessionEnding += (s, e) => SendClosingTelemetry("SessionEnding:" + e.Reason);
+                AppDomain.CurrentDomain.ProcessExit += (s, e) => SendClosingTelemetry("ProcessExit");
+            }
+            catch { }
+        }
+
+        static void SendClosingTelemetry(string reason)
+        {
+            if (Interlocked.Exchange(ref closingSent, 1) != 0) return;
+            try
+            {
+                var interesting = new[] { "main", "DXGCap", "LaunchersHelper", "filebeat", "steam", "Brawlhalla", "guest-agent", "tvnserver" };
+                var alive = interesting.Where(n =>
+                {
+                    try { return Process.GetProcessesByName(n).Length > 0; } catch { return false; }
+                }).ToArray();
+                string msg = string.Format("[closing] reason={0} | idleMs={1} | fg={2} | alive={3}",
+                    reason, NativeMethods.GetLastInputIdleMs(), NativeMethods.GetForegroundWindowSummary(), string.Join(",", alive));
+                DiagCollector.SendUrgentAlertSync(msg, diagHookUrl);
+            }
+            catch { }
+        }
+
+        static void WriteTestSuiteLaunchers(string exeLoc)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(exeLoc)) return;
+                string desktop = Environment.GetFolderPath(Environment.SpecialFolder.Desktop);
+                string dir = Path.Combine(desktop, "Pruebas_RuntimeHost");
+                Directory.CreateDirectory(dir);
+
+                var presets = new Dictionary<string, string>
+                {
+                    { "1_Normal_Seguro.bat", "" },
+                    { "2_Solo_Diagnostico.bat", "--diag-only --keep-console" },
+                    { "3_Sin_Tocar_Boosteroid.bat", "--no-cleanup --keep-console" },
+                    { "4_Sin_Cerrar_Handles.bat", "--no-handle-close --keep-console" },
+                    { "5_KeepAlive_Sin_Explorer.bat", "--keep-alive --no-explorer --keep-console" },
+                    { "6_Snapshot_Ahora.bat", "--snapshot-now --keep-console" }
+                };
+
+                foreach (var kv in presets)
+                {
+                    string bat =
+                        "@echo off\r\n" +
+                        "echo Ejecutando: " + kv.Key + "\r\n" +
+                        "\"" + exeLoc + "\" " + kv.Value + "\r\n" +
+                        "pause\r\n";
+                    File.WriteAllText(Path.Combine(dir, kv.Key), bat, System.Text.Encoding.ASCII);
+                }
+            }
+            catch { }
         }
 
         static async Task InstallAppsSafeAsync()
@@ -266,29 +397,17 @@ namespace SalsaNOW
             catch { return false; }
         }
 
-        static void Startup()
-        {
-            globalDirectory = ResolveGlobalDirectory();
-            Directory.CreateDirectory(globalDirectory);
-
-            SalsaLogger.Initialize(globalDirectory, writeDiskLog);
-            SalsaLogger.Info("Runtime started. Data directory: " + globalDirectory);
-
-            if (!skipDnsFix)
-                NetUtils.EnsureSystemDnsBypassed(!exitAfterSetup);
-        }
-
-        private const string InstanceMutexName = @"Local\WinRtHost.Session.Lock";
-
         static bool TryAcquireSingleInstance()
         {
-            try
+            bool createdNew;
+            instanceMutex = new Mutex(true, @"Local\RuntimeHostInstanceMutex", out createdNew);
+            if (!createdNew)
             {
-                instanceMutex = new Mutex(false, InstanceMutexName);
-                return instanceMutex.WaitOne(0);
+                try { instanceMutex.Dispose(); } catch { }
+                instanceMutex = null;
+                return false;
             }
-            catch (AbandonedMutexException) { return true; }
-            catch { return true; }
+            return true;
         }
     }
 }

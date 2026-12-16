@@ -4,6 +4,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
@@ -29,6 +30,8 @@ namespace SalsaNOW
         private static readonly object UdpSendLock = new object();
         private static bool _dnsChecked = false;
         private static bool _localDnsProxyRunning = false;
+
+        public static bool IsLocalDnsProxyRunning => _localDnsProxyRunning;
 
         static NetUtils()
         {
@@ -148,6 +151,9 @@ namespace SalsaNOW
                 if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
                     nic.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
                 if (!nic.Supports(NetworkInterfaceComponent.IPv4)) continue;
+                var ipProps = nic.GetIPProperties();
+                bool hasIpv4 = ipProps.UnicastAddresses.Any(x => x.Address.AddressFamily == AddressFamily.InterNetwork);
+                if (!hasIpv4) continue;
 
                 string name = nic.Name;
                 if (string.IsNullOrWhiteSpace(name)) continue;
@@ -165,7 +171,7 @@ namespace SalsaNOW
             return updated;
         }
 
-        private static bool CanReachUdpDns(string dnsServerIp, int timeoutMs)
+        internal static bool CanReachUdpDns(string dnsServerIp, int timeoutMs)
         {
             try
             {

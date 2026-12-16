@@ -393,5 +393,241 @@ namespace SalsaNOW
                 return p.TrimEnd('\\').ToLowerInvariant();
             }
         }
+
+        // Closes ONLY disk file handles whose normalized path starts with one of the target directory prefixes.
+        // Avoids closing arbitrary kernel handles (threads, mutexes, ALPC, sections) that crash live processes (WerFault).
+        public static int CloseFileHandlesUnderPaths(string processName, IEnumerable<string> pathPrefixes)
+        {
+            if (string.IsNullOrWhiteSpace(processName) || pathPrefixes == null)
+                return 0;
+
+            var normalizedPrefixes = new List<string>();
+            foreach (string raw in pathPrefixes)
+            {
+                string n = NormalizeComparablePath(raw);
+                if (!string.IsNullOrEmpty(n)) normalizedPrefixes.Add(n);
+            }
+            if (normalizedPrefixes.Count == 0) return 0;
+
+            var targetPids = new HashSet<int>();
+            foreach (var p in Process.GetProcessesByName(processName))
+            {
+                try { targetPids.Add(p.Id); }
+                catch { }
+                finally { try { p.Dispose(); } catch { } }
+            }
+            if (targetPids.Count == 0) return 0;
+
+            TryEnableSeDebugPrivilege();
+
+            int closed = 0;
+            int size = 0x100000;
+            IntPtr buffer = Marshal.AllocHGlobal(size);
+            try
+            {
+                while (true)
+                {
+                    uint status = NtQuerySystemInformation(SystemExtendedHandleInformation, buffer, size, out int needed);
+                    if (status == STATUS_INFO_LENGTH_MISMATCH || status == STATUS_BUFFER_TOO_SMALL)
+                    {
+                        Marshal.FreeHGlobal(buffer);
+                        size = Math.Max(needed, size * 2);
+                        buffer = Marshal.AllocHGlobal(size);
+                        continue;
+                    }
+                    if (status != STATUS_SUCCESS) return closed;
+                    break;
+                }
+
+                ulong numHandles = (ulong)(IntPtr.Size == 8 ? Marshal.ReadInt64(buffer) : Marshal.ReadInt32(buffer));
+                int entrySize = Marshal.SizeOf(typeof(SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX));
+                IntPtr entryPtr = IntPtr.Add(buffer, IntPtr.Size * 2);
+                IntPtr curProc = GetCurrentProcess();
+
+                for (ulong i = 0; i < numHandles; i++)
+                {
+                    var entry = (SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX)Marshal.PtrToStructure(
+                        IntPtr.Add(entryPtr, (int)(i * (ulong)entrySize)), typeof(SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX));
+
+                    int pid = HandleOwnerPidFromSystemHandle(entry.UniqueProcessId);
+                    if (pid == 0 || !targetPids.Contains(pid)) continue;
+
+                    IntPtr hRemote = OpenProcess(ProcessDupHandle, false, pid);
+                    if (hRemote == IntPtr.Zero) continue;
+
+                    try
+                    {
+                        if (!DuplicateHandle(hRemote, entry.HandleValue, curProc, out IntPtr hLocal, 0, false, DUPLICATE_SAME_ACCESS))
+                            continue;
+
+                        bool matchesTarget = false;
+                        try
+                        {
+                            if (GetFileType(hLocal) == FILE_TYPE_DISK)
+                            {
+                                var pathBuf = new StringBuilder(1024);
+                                uint len = GetFinalPathNameByHandle(hLocal, pathBuf, (uint)pathBuf.Capacity, FILE_NAME_NORMALIZED);
+                                if (len > 0 && len < pathBuf.Capacity)
+                                {
+                                    string norm = NormalizeComparablePath(pathBuf.ToString());
+                                    foreach (string pref in normalizedPrefixes)
+                                    {
+                                        if (norm.Equals(pref, StringComparison.OrdinalIgnoreCase) ||
+                                            norm.StartsWith(pref + "\\", StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            matchesTarget = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        finally
+                        {
+                            if (hLocal != IntPtr.Zero) CloseHandle(hLocal);
+                        }
+
+                        if (matchesTarget && DuplicateHandle(hRemote, entry.HandleValue, curProc, out IntPtr hClosed, 0, false, DUPLICATE_CLOSE_SOURCE))
+                        {
+                            if (hClosed != IntPtr.Zero) CloseHandle(hClosed);
+                            closed++;
+                        }
+                    }
+                    finally
+                    {
+                        CloseHandle(hRemote);
+                    }
+                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
+
+            return closed;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct LASTINPUTINFO
+        {
+            public uint cbSize;
+            public uint dwTime;
+        }
+
+        [DllImport("user32.dll")]
+        static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+
+        [DllImport("user32.dll")]
+        static extern IntPtr GetForegroundWindow();
+
+        [DllImport("kernel32.dll")]
+        public static extern ulong GetTickCount64();
+
+        [DllImport("kernel32.dll")]
+        static extern uint SetThreadExecutionState(uint esFlags);
+
+        const uint ES_CONTINUOUS = 0x80000000;
+        const uint ES_SYSTEM_REQUIRED = 0x00000001;
+        const uint ES_DISPLAY_REQUIRED = 0x00000002;
+
+        public static long GetLastInputIdleMs()
+        {
+            try
+            {
+                var lii = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO)) };
+                if (GetLastInputInfo(ref lii))
+                {
+                    uint now = unchecked((uint)Environment.TickCount);
+                    return unchecked(now - lii.dwTime);
+                }
+            }
+            catch { }
+            return -1;
+        }
+
+        public static bool SetKeepDisplayAwake(bool enable)
+        {
+            try
+            {
+                uint flags = enable ? (ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) : ES_CONTINUOUS;
+                return SetThreadExecutionState(flags) != 0;
+            }
+            catch { return false; }
+        }
+
+        public static string GetForegroundWindowSummary()
+        {
+            try
+            {
+                IntPtr hwnd = GetForegroundWindow();
+                if (hwnd == IntPtr.Zero) return "(none)";
+                GetWindowThreadProcessId(hwnd, out uint pid);
+                var sb = new StringBuilder(256);
+                GetWindowText(hwnd, sb, sb.Capacity);
+                string procName = "?";
+                try
+                {
+                    using (var p = Process.GetProcessById((int)pid))
+                        procName = p.ProcessName;
+                }
+                catch { }
+                return string.Format("{0} (PID {1}) title=\"{2}\"", procName, pid, sb.ToString());
+            }
+            catch { return "(err)"; }
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
+        struct DEVMODE
+        {
+            private const int CCHDEVICENAME = 32;
+            private const int CCHFORMNAME = 32;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = CCHDEVICENAME)]
+            public string dmDeviceName;
+            public short dmSpecVersion;
+            public short dmDriverVersion;
+            public short dmSize;
+            public short dmDriverExtra;
+            public int dmFields;
+            public int dmPositionX;
+            public int dmPositionY;
+            public int dmDisplayOrientation;
+            public int dmDisplayFixedOutput;
+            public short dmColor;
+            public short dmDuplex;
+            public short dmYResolution;
+            public short dmTTOption;
+            public short dmCollate;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = CCHFORMNAME)]
+            public string dmFormName;
+            public short dmLogPixels;
+            public int dmBitsPerPel;
+            public int dmPelsWidth;
+            public int dmPelsHeight;
+            public int dmDisplayFlags;
+            public int dmDisplayFrequency;
+            public int dmICMMethod;
+            public int dmICMIntent;
+            public int dmMediaType;
+            public int dmDitherType;
+            public int dmReserved1;
+            public int dmReserved2;
+            public int dmPanningWidth;
+            public int dmPanningHeight;
+        }
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        static extern bool EnumDisplaySettings(string lpszDeviceName, int iModeNum, ref DEVMODE lpDevMode);
+
+        public static string GetDisplayModeSummary()
+        {
+            try
+            {
+                var dm = new DEVMODE { dmSize = (short)Marshal.SizeOf(typeof(DEVMODE)) };
+                if (EnumDisplaySettings(null, -1, ref dm))
+                    return string.Format("{0}x{1} @ {2}Hz ({3}bpp)", dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency, dm.dmBitsPerPel);
+            }
+            catch { }
+            return "(unknown)";
+        }
     }
 }
