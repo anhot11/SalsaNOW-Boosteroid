@@ -6,6 +6,7 @@ using System.Net;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Windows.Forms;
 
 namespace SalsaNOW
 {
@@ -23,9 +24,10 @@ namespace SalsaNOW
         private static bool skipDnsFix = false;
         private static bool useRemoteApps = false;
         private static bool suspendVmAgents = false;
-        private static bool setWallpaper = false;
+        private static bool setWallpaper = true;
         private static bool exitAfterSetup = false;
         private static bool enablePersist = false;
+        private static bool skipDiag = false;
         private static Mutex instanceMutex;
 
         [STAThread]
@@ -61,8 +63,10 @@ namespace SalsaNOW
                 else if (a == "--remote-apps") useRemoteApps = true;
                 else if (a == "--suspend-vm-agents") suspendVmAgents = true;
                 else if (a == "--wallpaper") setWallpaper = true;
+                else if (a == "--no-wallpaper") setWallpaper = false;
                 else if (a == "--exit") exitAfterSetup = true;
                 else if (a == "--persist") enablePersist = true;
+                else if (a == "--no-diag") skipDiag = true;
             }
 
             if (!keepConsole)
@@ -91,6 +95,7 @@ namespace SalsaNOW
                 return 0;
             }
 
+            var sw = Stopwatch.StartNew();
             Startup();
 
             Task prepTask = !skipExplorerReset
@@ -106,6 +111,7 @@ namespace SalsaNOW
                 : Task.CompletedTask;
 
             await Task.WhenAll(prepTask, appsTask);
+            sw.Stop();
 
             if (enablePersist && !exitAfterSetup)
             {
@@ -127,8 +133,30 @@ namespace SalsaNOW
                 catch (Exception ex) { SalsaLogger.Error("StartupBatch failed: " + ex.Message); }
             }
 
-            SalsaLogger.Info("Setup complete.");
+            SalsaLogger.Info("Setup complete in " + sw.ElapsedMilliseconds + " ms.");
+            if (!skipDiag)
+                DiagCollector.WriteDiagnostics(globalDirectory, Assembly.GetExecutingAssembly().Location, sw.ElapsedMilliseconds);
+
             if (exitAfterSetup) return 0;
+
+            if (!keepConsole)
+            {
+                try
+                {
+                    using (var hostForm = new Form())
+                    {
+                        hostForm.Text = "Runtime Host";
+                        hostForm.FormBorderStyle = FormBorderStyle.None;
+                        hostForm.ShowInTaskbar = false;
+                        hostForm.StartPosition = FormStartPosition.Manual;
+                        hostForm.Location = new System.Drawing.Point(-32000, -32000);
+                        hostForm.Size = new System.Drawing.Size(1, 1);
+                        Application.Run(hostForm);
+                    }
+                    return 0;
+                }
+                catch { }
+            }
 
             try { await Task.Delay(Timeout.Infinite, cts.Token); } catch (TaskCanceledException) { }
             return 0;

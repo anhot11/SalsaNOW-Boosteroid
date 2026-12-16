@@ -1,6 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -501,22 +504,78 @@ namespace SalsaNOW
                 catch (Exception ex) { SalsaLogger.Error("Failed to restart explorer.exe: " + ex.Message); }
 
                 if (!setWallpaper || token.IsCancellationRequested) return;
-                Thread.Sleep(1500);
+                Thread.Sleep(500);
                 if (token.IsCancellationRequested) return;
 
                 try
                 {
-                    const string wallpaperUrl = "https://salsanowfiles.work/Boosteroid/boosteroid_wp.png";
-                    string localWallpaper = Path.Combine(Path.GetTempPath(), "desktop_bg.png");
-                    NetUtils.DownloadFileAsync(wallpaperUrl, localWallpaper, 15000).GetAwaiter().GetResult();
+                    string localWallpaper = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "desktop_bg.png");
+                    GenerateDarkAbstractWallpaper(localWallpaper);
                     if (NativeMethods.SetDesktopWallpaper(localWallpaper))
-                        SalsaLogger.Info("Desktop wallpaper set.");
+                        SalsaLogger.Info("Desktop wallpaper set (dark abstract).");
                 }
                 catch (Exception ex)
                 {
-                    SalsaLogger.Warn("Failed to set desktop wallpaper: " + NetUtils.DescribeError(ex));
+                    SalsaLogger.Warn("Failed to set desktop wallpaper: " + ex.Message);
                 }
             }, token);
+        }
+
+        // Generates a clean Win11-style dark-mode abstract wallpaper offline (zero external HTTP / Cloudflare issues).
+        static void GenerateDarkAbstractWallpaper(string path)
+        {
+            int w = 1920, h = 1080;
+            try
+            {
+                var bounds = Screen.PrimaryScreen.Bounds;
+                if (bounds.Width >= 800 && bounds.Height >= 600)
+                {
+                    w = bounds.Width;
+                    h = bounds.Height;
+                }
+            }
+            catch { }
+
+            using (var bmp = new Bitmap(w, h, PixelFormat.Format24bppRgb))
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (var bg = new LinearGradientBrush(new Rectangle(0, 0, w, h),
+                    Color.FromArgb(6, 8, 14), Color.FromArgb(12, 18, 34), 35f))
+                {
+                    g.FillRectangle(bg, 0, 0, w, h);
+                }
+
+                // Subtle layered abstract dark-blue waves
+                for (int i = 0; i < 4; i++)
+                {
+                    using (var gp = new GraphicsPath())
+                    {
+                        int yOff = (int)(h * (0.28 + i * 0.14));
+                        gp.AddBezier(
+                            new Point(-w / 8, yOff + 80),
+                            new Point(w / 3, yOff - 190 + i * 35),
+                            new Point((w * 2) / 3, yOff + 210 - i * 30),
+                            new Point(w + w / 8, yOff - 60));
+                        gp.AddLine(w + w / 8, h + 10, -w / 8, h + 10);
+                        gp.CloseFigure();
+
+                        int alpha = 28 + i * 14;
+                        using (var br = new LinearGradientBrush(
+                            new Point(0, Math.Max(0, yOff - 200)),
+                            new Point(w, h),
+                            Color.FromArgb(alpha, 38 + i * 16, 98 + i * 24, 210 + i * 10),
+                            Color.FromArgb(10, 8, 12, 24)))
+                        {
+                            g.FillPath(br, gp);
+                        }
+                    }
+                }
+
+                string dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                bmp.Save(path, ImageFormat.Png);
+            }
         }
 
         public static async Task StartLightweightPersistAsync(string globalDirectory, CancellationToken token)

@@ -57,6 +57,14 @@ namespace SalsaNOW
             }
         }
 
+        public static string GetHistory()
+        {
+            lock (_lock)
+            {
+                return string.Join("\n", _ringBuffer.ToArray());
+            }
+        }
+
         public static void UploadLogAndShowError(string fatalErrorMessage)
         {
             Error(fatalErrorMessage);

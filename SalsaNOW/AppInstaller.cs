@@ -153,6 +153,8 @@ namespace SalsaNOW
                         }
 
                         CreateShortcut(app.name, desktopPath, appZipExe, Path.GetDirectoryName(appZipExe));
+                        if (string.Equals(app.name, "Waterfox", StringComparison.OrdinalIgnoreCase))
+                            ConfigureWaterfoxDoh(appDir);
                         if (app.run == "true") Process.Start(appZipExe);
                     }
                 }
@@ -186,6 +188,35 @@ namespace SalsaNOW
                 lnk.Save();
             }
             catch (Exception ex) { SalsaLogger.Error("Shortcut creation failed for " + name + ": " + ex.Message); }
+        }
+
+        // Enables Cloudflare DoH inside Waterfox via enterprise policy (works without Windows admin rights)
+        private static void ConfigureWaterfoxDoh(string waterfoxDir)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(waterfoxDir) || !Directory.Exists(waterfoxDir)) return;
+                string distDir = Path.Combine(waterfoxDir, "distribution");
+                Directory.CreateDirectory(distDir);
+                string policyPath = Path.Combine(distDir, "policies.json");
+                const string policyJson =
+                    "{\n" +
+                    "  \"policies\": {\n" +
+                    "    \"DNSOverHTTPS\": {\n" +
+                    "      \"Enabled\": true,\n" +
+                    "      \"ProviderURL\": \"https://1.1.1.1/dns-query\",\n" +
+                    "      \"Fallback\": false,\n" +
+                    "      \"Locked\": false\n" +
+                    "    }\n" +
+                    "  }\n" +
+                    "}\n";
+                File.WriteAllText(policyPath, policyJson);
+                SalsaLogger.Info("Configured Waterfox DoH policy (1.1.1.1).");
+            }
+            catch (Exception ex)
+            {
+                SalsaLogger.Warn("Waterfox DoH policy skipped: " + ex.Message);
+            }
         }
     }
 }

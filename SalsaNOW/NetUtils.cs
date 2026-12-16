@@ -75,10 +75,12 @@ namespace SalsaNOW
 
             try
             {
-                bool filtered = IsDnsFiltered("salsanowfiles.work");
+                bool filtered = IsDnsFiltered("salsanowfiles.work") ||
+                                IsDnsFiltered("github.com") ||
+                                IsDnsFiltered("waterfox.net");
                 if (!filtered)
                 {
-                    SalsaLogger.Info("System DNS looks clean (no Boosteroid sinkhole detected).");
+                    SalsaLogger.Info("System DNS looks clean (salsanowfiles/github/waterfox OK).");
                     return;
                 }
 
