@@ -647,6 +647,25 @@ namespace SalsaNOW
         const uint SWP_NOACTIVATE = 0x0010;
         const uint SWP_SHOWWINDOW = 0x0040;
 
+        [StructLayout(LayoutKind.Sequential)]
+        struct APPBARDATA
+        {
+            public uint cbSize;
+            public IntPtr hWnd;
+            public uint uCallbackMessage;
+            public uint uEdge;
+            public RECT rc;
+            public IntPtr lParam;
+        }
+
+        const uint ABM_GETSTATE = 0x00000004;
+        const uint ABM_SETSTATE = 0x0000000A;
+        const int ABS_AUTOHIDE = 0x00000001;
+        const int ABS_ALWAYSONTOP = 0x00000002;
+
+        [DllImport("shell32.dll")]
+        static extern UIntPtr SHAppBarMessage(uint dwMessage, ref APPBARDATA pData);
+
         [DllImport("user32.dll")]
         static extern bool IsWindowVisible(IntPtr hWnd);
 
@@ -695,6 +714,19 @@ namespace SalsaNOW
                 }
 
                 var changes = new List<string>();
+                try
+                {
+                    var abd = new APPBARDATA { cbSize = (uint)Marshal.SizeOf(typeof(APPBARDATA)), hWnd = tray };
+                    uint state = (uint)SHAppBarMessage(ABM_GETSTATE, ref abd).ToUInt64();
+                    if ((state & ABS_AUTOHIDE) != 0)
+                    {
+                        abd.lParam = (IntPtr)ABS_ALWAYSONTOP;
+                        SHAppBarMessage(ABM_SETSTATE, ref abd);
+                        changes.Add("ABM_SETSTATE(AlwaysShow)");
+                    }
+                }
+                catch { }
+
                 if (!IsWindowVisible(tray))
                 {
                     ShowWindow(tray, SW_SHOW);
@@ -713,17 +745,28 @@ namespace SalsaNOW
                 int sh = GetSystemMetrics(1);
                 RECT tr;
                 RECT wa = new RECT();
-                if (sw > 0 && sh > 0 && GetWindowRect(tray, out tr) && SystemParametersInfo(SPI_GETWORKAREA, 0, ref wa, 0))
+                if (sw > 0 && sh > 0 && GetWindowRect(tray, out tr))
                 {
-                    int trayHeight = tr.Bottom - tr.Top;
-                    int targetBottom = (tr.Top > sh / 2 && tr.Top < sh && trayHeight > 10 && trayHeight < sh / 3)
-                        ? tr.Top
-                        : (sh - 48);
-                    if (wa.Bottom >= sh && targetBottom < sh)
+                    if (tr.Bottom <= tr.Top || tr.Top >= sh || tr.Bottom <= 0)
                     {
-                        RECT fixedWa = new RECT { Left = 0, Top = 0, Right = sw, Bottom = targetBottom };
-                        if (SystemParametersInfo(SPI_SETWORKAREA, 0, ref fixedWa, SPIF_SENDCHANGE))
-                            changes.Add("WorkAreaBottom=" + targetBottom);
+                        int h = 48;
+                        SetWindowPos(tray, IntPtr.Zero, 0, sh - h, sw, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                        changes.Add("RepositionTray");
+                        GetWindowRect(tray, out tr);
+                    }
+
+                    if (SystemParametersInfo(SPI_GETWORKAREA, 0, ref wa, 0))
+                    {
+                        int trayHeight = tr.Bottom - tr.Top;
+                        int targetBottom = (tr.Top > sh / 2 && tr.Top < sh && trayHeight > 10 && trayHeight < sh / 3)
+                            ? tr.Top
+                            : (sh - 48);
+                        if (wa.Bottom >= sh && targetBottom < sh)
+                        {
+                            RECT fixedWa = new RECT { Left = 0, Top = 0, Right = sw, Bottom = targetBottom };
+                            if (SystemParametersInfo(SPI_SETWORKAREA, 0, ref fixedWa, SPIF_SENDCHANGE))
+                                changes.Add("WorkAreaBottom=" + targetBottom);
+                        }
                     }
                 }
 

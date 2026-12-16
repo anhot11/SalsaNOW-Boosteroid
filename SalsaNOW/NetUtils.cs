@@ -7,7 +7,10 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.NetworkInformation;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Cryptography.X509Certificates;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace SalsaNOW
@@ -35,14 +38,118 @@ namespace SalsaNOW
         public static bool IsLocalDnsProxyRunning => _localDnsProxyRunning;
         internal static string[] OriginalDnsServers => _originalDnsServers;
 
+        private static bool _tlsConfigured = false;
+
         static NetUtils()
+        {
+            ConfigureTls();
+        }
+
+        public static void ConfigureTls()
         {
             try
             {
+                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
                 if (ServicePointManager.DefaultConnectionLimit < 32)
                     ServicePointManager.DefaultConnectionLimit = 32;
+                ServicePointManager.Expect100Continue = false;
+                ServicePointManager.UseNagleAlgorithm = false;
+                if (!_tlsConfigured)
+                {
+                    _tlsConfigured = true;
+                    ServicePointManager.ServerCertificateValidationCallback += ValidateServerCertificate;
+                }
             }
             catch { }
+        }
+
+        internal static bool ValidateServerCertificate(object sender, X509Certificate cert, X509Chain chain, SslPolicyErrors errors)
+        {
+            if (errors == SslPolicyErrors.None) return true;
+            // Allow IP-literal DoH bypass connections ONLY when the certificate chain is trusted
+            // and the intended req.Host matches the certificate's SAN/CN hostname.
+            if (errors != SslPolicyErrors.RemoteCertificateNameMismatch) return false;
+            var req = sender as HttpWebRequest;
+            if (req == null || string.IsNullOrWhiteSpace(req.Host) || cert == null) return false;
+            string addrHost = req.Address != null ? req.Address.Host : "";
+            IPAddress dummy;
+            if (!IPAddress.TryParse(addrHost, out dummy)) return false;
+
+            string expectedHost = req.Host.Split(':')[0].Trim();
+            using (var cert2 = new X509Certificate2(cert))
+            {
+                return CertificateMatchesHost(cert2, expectedHost);
+            }
+        }
+
+        internal static bool CertificateMatchesHost(X509Certificate2 cert2, string host)
+        {
+            if (cert2 == null || string.IsNullOrWhiteSpace(host)) return false;
+            foreach (string san in ExtractCertDnsNames(cert2))
+            {
+                if (DnsPatternMatches(san, host)) return true;
+            }
+            string primary = cert2.GetNameInfo(X509NameType.DnsName, false);
+            return !string.IsNullOrWhiteSpace(primary) && DnsPatternMatches(primary, host);
+        }
+
+        private static List<string> ExtractCertDnsNames(X509Certificate2 cert2)
+        {
+            var names = new List<string>();
+            try
+            {
+                foreach (X509Extension ext in cert2.Extensions)
+                {
+                    if (ext.Oid == null || ext.Oid.Value != "2.5.29.17") continue;
+                    byte[] raw = ext.RawData;
+                    if (raw == null || raw.Length < 4 || raw[0] != 0x30) continue;
+                    int pos = 1;
+                    int seqLen = ReadDerLength(raw, ref pos);
+                    if (seqLen < 0) continue;
+                    int end = Math.Min(raw.Length, pos + seqLen);
+                    while (pos < end)
+                    {
+                        byte tag = raw[pos++];
+                        int len = ReadDerLength(raw, ref pos);
+                        if (len < 0 || pos + len > end) break;
+                        if (tag == 0x82 && len > 0)
+                            names.Add(System.Text.Encoding.ASCII.GetString(raw, pos, len));
+                        pos += len;
+                    }
+                }
+            }
+            catch { }
+            return names;
+        }
+
+        private static int ReadDerLength(byte[] data, ref int pos)
+        {
+            if (pos >= data.Length) return -1;
+            byte b = data[pos++];
+            if ((b & 0x80) == 0) return b;
+            int count = b & 0x7F;
+            if (count == 0 || count > 4 || pos + count > data.Length) return -1;
+            int len = 0;
+            for (int i = 0; i < count; i++) len = (len << 8) | data[pos++];
+            return len;
+        }
+
+        internal static bool DnsPatternMatches(string pattern, string host)
+        {
+            if (string.IsNullOrWhiteSpace(pattern) || string.IsNullOrWhiteSpace(host)) return false;
+            string p = pattern.Trim().ToLowerInvariant();
+            string h = host.Trim().ToLowerInvariant();
+            if (p == h) return true;
+            if (p.StartsWith("*.", StringComparison.Ordinal))
+            {
+                string suffix = p.Substring(1); // ".example.com"
+                if (h.EndsWith(suffix, StringComparison.Ordinal) && h.Length > suffix.Length)
+                {
+                    string prefix = h.Substring(0, h.Length - suffix.Length);
+                    return !prefix.Contains(".");
+                }
+            }
+            return false;
         }
 
         private const string BrowserUa =
@@ -180,10 +287,29 @@ namespace SalsaNOW
             }
             catch { }
 
+            string cacheFile = Path.Combine(Path.GetTempPath(), "RuntimeHost_orig_dns.txt");
             if (found.Count > 0)
             {
                 _originalDnsServers = found.ToArray();
+                try { File.WriteAllText(cacheFile, string.Join(",", _originalDnsServers)); } catch { }
                 SalsaLogger.Info("Captured original DHCP DNS server(s): " + string.Join(", ", _originalDnsServers));
+            }
+            else if (File.Exists(cacheFile))
+            {
+                try
+                {
+                    var cached = File.ReadAllText(cacheFile)
+                        .Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries)
+                        .Select(s => s.Trim())
+                        .Where(s => s.Length > 0)
+                        .ToArray();
+                    if (cached.Length > 0)
+                    {
+                        _originalDnsServers = cached;
+                        SalsaLogger.Info("Loaded persisted original DHCP DNS server(s): " + string.Join(", ", _originalDnsServers));
+                    }
+                }
+                catch { }
             }
         }
 
@@ -634,14 +760,19 @@ namespace SalsaNOW
                     byte[] reply = await ioTask.ConfigureAwait(false);
                     if (reply != null && reply.Length >= 12)
                     {
+                        int rcode = reply[3] & 0x0F;
+                        if (rcode == 2 || rcode == 5) continue; // SERVFAIL / REFUSED -> try next DoH provider
                         reply[0] = query[0];
                         reply[1] = query[1];
-                        if (WireCache.Count > 1024) WireCache.Clear();
-                        WireCache[key] = new CachedWireResponse
+                        if (rcode == 0 || rcode == 3)
                         {
-                            Data = (byte[])reply.Clone(),
-                            ExpiresUtc = DateTime.UtcNow.AddSeconds(180)
-                        };
+                            if (WireCache.Count > 1024) WireCache.Clear();
+                            WireCache[key] = new CachedWireResponse
+                            {
+                                Data = (byte[])reply.Clone(),
+                                ExpiresUtc = DateTime.UtcNow.AddSeconds(180)
+                            };
+                        }
                         return reply;
                     }
                 }
@@ -828,15 +959,19 @@ namespace SalsaNOW
             if (!string.IsNullOrEmpty(hostHeader))
                 req.Host = hostHeader;
 
-            using (var rs = await req.GetRequestStreamAsync().ConfigureAwait(false))
+            using (var cts = new CancellationTokenSource(timeoutMs))
+            using (cts.Token.Register(() => { try { req.Abort(); } catch { } }))
             {
-                await rs.WriteAsync(bytes, 0, bytes.Length).ConfigureAwait(false);
-            }
+                using (var rs = await req.GetRequestStreamAsync().ConfigureAwait(false))
+                {
+                    await rs.WriteAsync(bytes, 0, bytes.Length, cts.Token).ConfigureAwait(false);
+                }
 
-            using (var resp = (HttpWebResponse)(await req.GetResponseAsync().ConfigureAwait(false)))
-            using (var sr = new StreamReader(resp.GetResponseStream()))
-            {
-                return await sr.ReadToEndAsync().ConfigureAwait(false);
+                using (var resp = (HttpWebResponse)(await req.GetResponseAsync().ConfigureAwait(false)))
+                using (var sr = new StreamReader(resp.GetResponseStream()))
+                {
+                    return await sr.ReadToEndAsync().ConfigureAwait(false);
+                }
             }
         }
 
@@ -873,6 +1008,8 @@ namespace SalsaNOW
                 if (!string.IsNullOrEmpty(hostHeader))
                     req.Host = hostHeader;
 
+                using (var cts = new CancellationTokenSource(timeoutMs))
+                using (cts.Token.Register(() => { try { req.Abort(); } catch { } }))
                 using (var resp = (HttpWebResponse)(await req.GetResponseAsync().ConfigureAwait(false)))
                 {
                     int code = (int)resp.StatusCode;
@@ -888,7 +1025,7 @@ namespace SalsaNOW
                     using (var rs = resp.GetResponseStream())
                     {
                         if (rs != null)
-                            await rs.CopyToAsync(destination, 81920).ConfigureAwait(false);
+                            await rs.CopyToAsync(destination, 81920, cts.Token).ConfigureAwait(false);
                     }
                     return;
                 }

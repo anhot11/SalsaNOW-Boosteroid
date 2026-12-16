@@ -124,7 +124,8 @@ namespace SalsaNOW
             {
                 string webhookUrl = ResolveWebhookUrl(explicitWebhookUrl);
                 if (string.IsNullOrEmpty(webhookUrl)) return;
-                NetUtils.UploadPostAsync(webhookUrl, SanitizeText(message), 2000).GetAwaiter().GetResult();
+                var sendTask = NetUtils.UploadPostAsync(webhookUrl, SanitizeText(message), 1800);
+                Task.WhenAny(sendTask, Task.Delay(2000)).GetAwaiter().GetResult();
             }
             catch { }
         }

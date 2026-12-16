@@ -98,11 +98,7 @@ namespace SalsaNOW
                 try { NativeMethods.ShowWindow(NativeMethods.GetConsoleWindow(), NativeMethods.SW_HIDE); } catch { }
             }
 
-            ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
-            ServicePointManager.ServerCertificateValidationCallback += (sender, cert, chain, errors) => true;
-            ServicePointManager.DefaultConnectionLimit = 32;
-            ServicePointManager.Expect100Continue = false;
-            ServicePointManager.UseNagleAlgorithm = false;
+            NetUtils.ConfigureTls();
 
             string exeLoc = Assembly.GetExecutingAssembly().Location;
 

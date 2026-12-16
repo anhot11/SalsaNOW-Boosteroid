@@ -54,6 +54,7 @@ namespace SalsaNOW
                 DateTime lastEventCheckUtc = DateTime.UtcNow.AddSeconds(-5);
                 var alertCooldown = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
                 var logOffsets = InitBoosteroidLogOffsets();
+                DateTime lastShellHealUtc = DateTime.MinValue;
 
                 while (!token.IsCancellationRequested)
                 {
@@ -65,9 +66,17 @@ namespace SalsaNOW
 
                     try
                     {
-                        // 0. Keep taskbar visible if Boosteroid's LaunchersHelper hides Shell_TrayWnd
-                        if (NativeMethods.EnsureTaskbarVisible(out string tbAction) && !string.IsNullOrEmpty(tbAction))
-                            Record("Taskbar restored: " + tbAction);
+                        // 0. Keep taskbar visible (and self-heal missing Shell_TrayWnd at most once per 30s)
+                        if (NativeMethods.EnsureTaskbarVisible(out string tbAction))
+                        {
+                            if (!string.IsNullOrEmpty(tbAction)) Record("Taskbar restored: " + tbAction);
+                        }
+                        else if (tbAction == "missing" && (DateTime.UtcNow - lastShellHealUtc).TotalSeconds >= 30)
+                        {
+                            lastShellHealUtc = DateTime.UtcNow;
+                            TryTriggerUnelevatedExplorer();
+                            Record("Taskbar missing -> triggered CreateExplorerShellUnelevatedTask.");
+                        }
 
                         // 0b. Live tail LaunchersHelperLog.txt & node-be.txt for immediate closing/inactivity alerts
                         CheckBoosteroidLogsLive(logOffsets, diagHookUrl, alertCooldown);
@@ -229,6 +238,23 @@ namespace SalsaNOW
                 }
                 catch { }
             }
+        }
+
+        static void TryTriggerUnelevatedExplorer()
+        {
+            try
+            {
+                using (var p = Process.Start(new ProcessStartInfo("schtasks.exe", "/run /tn \"CreateExplorerShellUnelevatedTask\"")
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    WindowStyle = ProcessWindowStyle.Hidden
+                }))
+                {
+                    if (p != null) p.WaitForExit(3000);
+                }
+            }
+            catch { }
         }
 
         static Dictionary<string, long> InitBoosteroidLogOffsets()
