@@ -227,7 +227,17 @@ namespace SalsaNOW
             }
         }
 
-        public static async Task<string> UploadPutAsync(string url, string body, int timeoutMs = 12000)
+        public static Task<string> UploadPutAsync(string url, string body, int timeoutMs = 12000)
+        {
+            return UploadTextAsync(url, "PUT", body, timeoutMs);
+        }
+
+        public static Task<string> UploadPostAsync(string url, string body, int timeoutMs = 10000)
+        {
+            return UploadTextAsync(url, "POST", body, timeoutMs);
+        }
+
+        public static async Task<string> UploadTextAsync(string url, string method, string body, int timeoutMs = 12000)
         {
             Uri uri = new Uri(url);
             string connectUrl = url;
@@ -247,7 +257,7 @@ namespace SalsaNOW
 
             byte[] bytes = System.Text.Encoding.UTF8.GetBytes(body ?? "");
             var req = (HttpWebRequest)WebRequest.Create(connectUrl);
-            req.Method = "PUT";
+            req.Method = method;
             req.UserAgent = "curl/8.5.0";
             req.ContentType = "text/plain; charset=utf-8";
             req.ContentLength = bytes.Length;

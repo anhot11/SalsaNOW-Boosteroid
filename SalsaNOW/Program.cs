@@ -29,6 +29,7 @@ namespace SalsaNOW
         private static bool enablePersist = false;
         private static bool skipDiag = false;
         private static bool autoUploadDiag = true;
+        private static string diagHookUrl = null;
         private static Mutex instanceMutex;
 
         [STAThread]
@@ -69,6 +70,7 @@ namespace SalsaNOW
                 else if (a == "--persist") enablePersist = true;
                 else if (a == "--no-diag") skipDiag = true;
                 else if (a == "--no-auto-diag") autoUploadDiag = false;
+                else if (a == "--diag-hook" && i + 1 < args.Length) { diagHookUrl = args[++i]; }
             }
 
             if (!keepConsole)
@@ -137,7 +139,22 @@ namespace SalsaNOW
 
             SalsaLogger.Info("Setup complete in " + sw.ElapsedMilliseconds + " ms.");
             if (!skipDiag)
-                await DiagCollector.WriteAndUploadDiagnosticsAsync(globalDirectory, Assembly.GetExecutingAssembly().Location, sw.ElapsedMilliseconds, autoUploadDiag);
+            {
+                string exeLoc = Assembly.GetExecutingAssembly().Location;
+                await DiagCollector.WriteAndUploadDiagnosticsAsync(globalDirectory, exeLoc, sw.ElapsedMilliseconds, autoUploadDiag, "boot", diagHookUrl);
+                if (!exitAfterSetup && autoUploadDiag)
+                {
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            await Task.Delay(45000, cts.Token);
+                            await DiagCollector.WriteAndUploadDiagnosticsAsync(globalDirectory, exeLoc, sw.ElapsedMilliseconds + 45000, true, "t45s", diagHookUrl);
+                        }
+                        catch { }
+                    });
+                }
+            }
 
             if (exitAfterSetup) return 0;
 

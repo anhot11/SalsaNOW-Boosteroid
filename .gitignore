@@ -1,6 +1,8 @@
 .tools/
 dist/
 SalsaNOWData/
+RuntimeData/
+diag_webhook.txt
 *.log
 *.user
 *.suo

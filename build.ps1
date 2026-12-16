@@ -58,6 +58,7 @@ New-Item -ItemType Directory -Force -Path $dist | Out-Null
 $outExe = Join-Path $dist 'SalsaNOW.exe'
 $icon = Join-Path $root 'SalsaNOW\SalsaNOWLimeIcon.ico'
 $appsJson = Join-Path $root 'apps-boosteroid.json'
+$webhookFile = Join-Path $root 'diag_webhook.txt'
 
 $argsList = @(
     '/nologo',
@@ -73,6 +74,9 @@ $argsList = @(
     "/resource:$newtonsoft,Newtonsoft.Json.dll",
     "/resource:$appsJson,apps-boosteroid.json"
 )
+if (Test-Path $webhookFile) {
+    $argsList += "/resource:$webhookFile,diag_webhook.txt"
+}
 foreach ($r in $refs) { $argsList += "/r:$r" }
 foreach ($s in $sources) { $argsList += $s }
 

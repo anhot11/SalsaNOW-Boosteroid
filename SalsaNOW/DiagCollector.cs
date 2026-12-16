@@ -7,6 +7,7 @@ using System.Linq;
 using System.Management;
 using System.Net;
 using System.Net.NetworkInformation;
+using System.Reflection;
 using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -16,9 +17,15 @@ namespace SalsaNOW
 {
     internal static class DiagCollector
     {
-        public static async Task WriteAndUploadDiagnosticsAsync(string globalDirectory, string exePath, long elapsedMs, bool autoUpload)
+        public static async Task WriteAndUploadDiagnosticsAsync(
+            string globalDirectory,
+            string exePath,
+            long elapsedMs,
+            bool autoUpload,
+            string stageTag = "boot",
+            string explicitWebhookUrl = null)
         {
-            string text = BuildReport(globalDirectory, exePath, elapsedMs);
+            string text = BuildReport(globalDirectory, exePath, elapsedMs, stageTag);
             string desktop = Environment.GetFolderPath(Environment.SpecialFolder.Desktop);
             string diagDesktop = Path.Combine(desktop, "vm_diag.txt");
             string diagData = Path.Combine(globalDirectory, "vm_diag.txt");
@@ -39,15 +46,29 @@ namespace SalsaNOW
             {
                 try
                 {
-                    string resp = await NetUtils.UploadPutAsync("https://sendit.sh/vm_diag.txt", text, 10000);
+                    string fileName = string.Equals(stageTag, "boot", StringComparison.OrdinalIgnoreCase)
+                        ? "vm_diag.txt"
+                        : "vm_diag_" + stageTag + ".txt";
+                    string resp = await NetUtils.UploadPutAsync("https://sendit.sh/" + fileName, text, 10000);
                     var m = Regex.Match(resp ?? "", @"https?://sendit\.sh/[^\s""'<>]+", RegexOptions.IgnoreCase);
                     string link = m.Success ? m.Value.Trim() : (resp ?? "").Trim();
                     if (!string.IsNullOrEmpty(link))
                     {
                         string linkFile = Path.Combine(desktop, "DIAG_LINK.txt");
-                        File.WriteAllText(linkFile, link + Environment.NewLine, Encoding.UTF8);
-                        try { File.WriteAllText(Path.Combine(globalDirectory, "DIAG_LINK.txt"), link + Environment.NewLine, Encoding.UTF8); } catch { }
-                        SalsaLogger.Info("Diag uploaded -> " + link);
+                        try { File.AppendAllText(linkFile, "[" + stageTag + "] " + link + Environment.NewLine, Encoding.UTF8); } catch { }
+                        try { File.AppendAllText(Path.Combine(globalDirectory, "DIAG_LINK.txt"), "[" + stageTag + "] " + link + Environment.NewLine, Encoding.UTF8); } catch { }
+                        SalsaLogger.Info("Diag uploaded (" + stageTag + ") -> " + link);
+
+                        string webhookUrl = ResolveWebhookUrl(explicitWebhookUrl);
+                        if (!string.IsNullOrEmpty(webhookUrl))
+                        {
+                            try
+                            {
+                                string summary = "[" + stageTag + "] " + link + " | admin=" + IsAdministrator() + " | ms=" + elapsedMs + " | user=" + Environment.UserName;
+                                await NetUtils.UploadPostAsync(webhookUrl, summary, 8000);
+                            }
+                            catch { }
+                        }
                     }
                 }
                 catch (Exception ex)
@@ -57,10 +78,34 @@ namespace SalsaNOW
             }
         }
 
-        public static string BuildReport(string globalDirectory, string exePath, long elapsedMs)
+        static string ResolveWebhookUrl(string explicitUrl)
+        {
+            if (!string.IsNullOrWhiteSpace(explicitUrl)) return explicitUrl.Trim();
+            string env = Environment.GetEnvironmentVariable("DIAG_WEBHOOK_URL");
+            if (!string.IsNullOrWhiteSpace(env)) return env.Trim();
+
+            try
+            {
+                using (var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("diag_webhook.txt"))
+                {
+                    if (stream != null)
+                    {
+                        using (var sr = new StreamReader(stream))
+                        {
+                            string val = (sr.ReadToEnd() ?? "").Trim();
+                            if (!string.IsNullOrEmpty(val)) return val;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        public static string BuildReport(string globalDirectory, string exePath, long elapsedMs, string stageTag = "boot")
         {
             var sb = new StringBuilder();
-            sb.AppendLine("=== RUNTIME DIAGNOSTICS (SANITIZED) ===");
+            sb.AppendLine("=== RUNTIME DIAGNOSTICS (SANITIZED, STAGE=" + stageTag + ") ===");
             sb.AppendLine("TimestampUtc: " + DateTime.UtcNow.ToString("o"));
             sb.AppendLine("ElapsedSetupMs: " + elapsedMs);
             sb.AppendLine("OS: " + Environment.OSVersion + " | 64Bit=" + Environment.Is64BitOperatingSystem);
@@ -142,7 +187,7 @@ namespace SalsaNOW
             }
             catch (Exception ex) { sb.AppendLine("NIC err: " + ex.Message); }
 
-            foreach (string host in new[] { "salsanowfiles.work", "github.com", "api.github.com", "waterfox.net", "sendit.sh" })
+            foreach (string host in new[] { "salsanowfiles.work", "github.com", "api.github.com", "waterfox.net", "sendit.sh", "ntfy.sh" })
             {
                 try
                 {
