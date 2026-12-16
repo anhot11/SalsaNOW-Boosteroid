@@ -629,5 +629,42 @@ namespace SalsaNOW
             catch { }
             return "(unknown)";
         }
+
+        [DllImport("user32.dll")]
+        static extern bool IsWindowVisible(IntPtr hWnd);
+
+        public static List<string> GetWindowsSummaryForPids(HashSet<int> targetPids)
+        {
+            var results = new List<string>();
+            if (targetPids == null || targetPids.Count == 0) return results;
+            try
+            {
+                EnumWindows((hWnd, lp) =>
+                {
+                    try
+                    {
+                        GetWindowThreadProcessId(hWnd, out uint pid);
+                        if (!targetPids.Contains((int)pid)) return true;
+                        bool vis = IsWindowVisible(hWnd);
+                        var title = new StringBuilder(256);
+                        var cls = new StringBuilder(128);
+                        GetWindowText(hWnd, title, title.Capacity);
+                        GetClassName(hWnd, cls, cls.Capacity);
+                        if (!vis && title.Length == 0) return true;
+                        results.Add(string.Format("PID={0} hwnd=0x{1:X} vis={2} cls=\"{3}\" title=\"{4}\"",
+                            pid, hWnd.ToInt64(), vis, cls.ToString(), title.ToString()));
+                    }
+                    catch { }
+                    return results.Count < 60;
+                }, IntPtr.Zero);
+            }
+            catch { }
+            return results;
+        }
+
+        public delegate bool ConsoleCtrlDelegate(int ctrlType);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool SetConsoleCtrlHandler(ConsoleCtrlDelegate handler, bool add);
     }
 }

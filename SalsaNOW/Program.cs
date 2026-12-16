@@ -40,6 +40,7 @@ namespace SalsaNOW
         private static string activeFlagsSummary = "";
         private static Mutex instanceMutex;
         private static int closingSent = 0;
+        private static NativeMethods.ConsoleCtrlDelegate consoleCtrlHandler;
 
         [STAThread]
         static int Main(string[] args)
@@ -194,9 +195,11 @@ namespace SalsaNOW
             if (!skipDiag)
             {
                 await DiagCollector.WriteAndUploadDiagnosticsAsync(globalDirectory, exeLoc, sw.ElapsedMilliseconds, autoUploadDiag, "boot", diagHookUrl, activeFlagsSummary);
-                if (!exitAfterSetup && autoUploadDiag)
+                if (!exitAfterSetup)
                 {
-                    StartPeriodicTelemetry(exeLoc, sw.ElapsedMilliseconds);
+                    TimelineMonitor.Start(globalDirectory, diagHookUrl, cts.Token);
+                    if (autoUploadDiag)
+                        StartPeriodicTelemetry(exeLoc, sw.ElapsedMilliseconds);
                 }
             }
 
@@ -230,10 +233,14 @@ namespace SalsaNOW
         {
             var stages = new[]
             {
-                Tuple.Create(45000, "t45s"),
-                Tuple.Create(135000, "t3m"),
-                Tuple.Create(240000, "t7m"),
-                Tuple.Create(300000, "t12m")
+                Tuple.Create(30000, "t30s"),
+                Tuple.Create(60000, "t90s"),
+                Tuple.Create(90000, "t3m"),
+                Tuple.Create(120000, "t5m"),
+                Tuple.Create(180000, "t8m"),
+                Tuple.Create(180000, "t11m"),
+                Tuple.Create(240000, "t15m"),
+                Tuple.Create(300000, "t20m")
             };
 
             _ = Task.Run(async () =>
@@ -259,6 +266,12 @@ namespace SalsaNOW
             {
                 SystemEvents.SessionEnding += (s, e) => SendClosingTelemetry("SessionEnding:" + e.Reason);
                 AppDomain.CurrentDomain.ProcessExit += (s, e) => SendClosingTelemetry("ProcessExit");
+                consoleCtrlHandler = ctrlType =>
+                {
+                    SendClosingTelemetry("ConsoleCtrl:" + ctrlType);
+                    return false;
+                };
+                NativeMethods.SetConsoleCtrlHandler(consoleCtrlHandler, true);
             }
             catch { }
         }

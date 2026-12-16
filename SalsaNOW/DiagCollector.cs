@@ -2,6 +2,7 @@ using Microsoft.Win32;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Diagnostics.Eventing.Reader;
 using System.IO;
 using System.Linq;
 using System.Management;
@@ -171,17 +172,25 @@ namespace SalsaNOW
             if (string.Equals(stageTag, "pre", StringComparison.OrdinalIgnoreCase) || deepSnapshot)
                 AppendBoosteroidState(sb);
 
-            AppendSteamTelemetry(sb, deepSnapshot);
+            if (string.Equals(stageTag, "pre", StringComparison.OrdinalIgnoreCase))
+                AppendBoosteroidBinaryStrings(sb);
+
+            AppendSteamTelemetry(sb, deepSnapshot, exePath);
             AppendWaterfoxState(sb, globalDirectory);
             AppendNetworkTelemetry(sb, stageTag);
             AppendProcessesWithCommandLines(sb);
 
             if (deepSnapshot)
             {
+                AppendKeyProcessDetails(sb);
+                AppendEnvironmentAndPolicies(sb);
                 AppendEventLogs(sb);
                 AppendAutorunsAndTasks(sb);
                 AppendInterestingServices(sb);
             }
+
+            sb.AppendLine("\n=== TIMELINE WATCH LOG ===");
+            sb.AppendLine(TimelineMonitor.GetHistory());
 
             sb.AppendLine("\n=== RUNTIME LOG ===");
             sb.AppendLine(SalsaLogger.GetHistory());
@@ -374,9 +383,25 @@ namespace SalsaNOW
             }
         }
 
-        static void AppendSteamTelemetry(StringBuilder sb, bool deepSnapshot)
+        static void AppendSteamTelemetry(StringBuilder sb, bool deepSnapshot, string exePath)
         {
             sb.AppendLine("\n=== STEAM TELEMETRY (SANITIZED) ===");
+            string exeDir = Path.GetDirectoryName(exePath) ?? "";
+            if (!string.IsNullOrEmpty(exeDir) && Directory.Exists(exeDir))
+            {
+                try
+                {
+                    var items = new List<string>();
+                    foreach (string f in Directory.GetFiles(exeDir).Take(30))
+                    {
+                        var fi = new FileInfo(f);
+                        items.Add(string.Format("{0}({1}, utc={2:HH:mm:ss})", fi.Name, FormatBytes(fi.Length), fi.LastWriteTimeUtc));
+                    }
+                    sb.AppendLine("GameExeDir files: " + string.Join(", ", items));
+                }
+                catch { }
+            }
+
             const string steamRoot = @"C:\Program Files (x86)\Steam";
             if (!Directory.Exists(steamRoot))
             {
@@ -524,6 +549,47 @@ namespace SalsaNOW
 
             // Steam Registry
             AppendSteamRegistry(sb);
+
+            // Running/Updating Steam AppID flags
+            try
+            {
+                using (var appsKey = Registry.CurrentUser.OpenSubKey(@"Software\Valve\Steam\Apps", false))
+                {
+                    if (appsKey != null)
+                    {
+                        var activeApps = new List<string>();
+                        foreach (string sub in appsKey.GetSubKeyNames().Take(80))
+                        {
+                            try
+                            {
+                                using (var ak = appsKey.OpenSubKey(sub, false))
+                                {
+                                    if (ak == null) continue;
+                                    int run = Convert.ToInt32(ak.GetValue("Running") ?? 0);
+                                    int upd = Convert.ToInt32(ak.GetValue("Updating") ?? 0);
+                                    if (run != 0 || upd != 0)
+                                        activeApps.Add(sub + "(Running=" + run + ",Updating=" + upd + ",Name=" + ak.GetValue("Name") + ")");
+                                }
+                            }
+                            catch { }
+                        }
+                        sb.AppendLine("HKCU\\Steam\\Apps active: " + (activeApps.Count == 0 ? "(none)" : string.Join(" | ", activeApps)));
+                    }
+                }
+            }
+            catch { }
+
+            string dumpsDir = Path.Combine(steamRoot, "dumps");
+            if (Directory.Exists(dumpsDir))
+            {
+                try
+                {
+                    var dmps = Directory.GetFiles(dumpsDir).OrderByDescending(f => File.GetLastWriteTimeUtc(f)).Take(12)
+                        .Select(f => { var fi = new FileInfo(f); return fi.Name + "(" + FormatBytes(fi.Length) + "," + fi.LastWriteTimeUtc.ToString("HH:mm:ss") + ")"; });
+                    sb.AppendLine("Steam\\dumps: " + string.Join(", ", dmps));
+                }
+                catch { }
+            }
 
             // Steam Logs (list + tail of key logs)
             string logsDir = Path.Combine(steamRoot, "logs");
@@ -734,46 +800,261 @@ namespace SalsaNOW
             catch (Exception ex) { sb.AppendLine("Proc err: " + ex.Message); }
         }
 
-        static void AppendEventLogs(StringBuilder sb)
+        static void AppendBoosteroidBinaryStrings(StringBuilder sb)
         {
-            sb.AppendLine("\n=== RECENT WINDOWS EVENT LOGS (Application + System, <=2h) ===");
-            DateTime cutoff = DateTime.UtcNow.AddHours(-2);
-            AppendSingleEventLog(sb, "Application", cutoff, 20, false);
-            AppendSingleEventLog(sb, "System", cutoff, 25, true);
+            sb.AppendLine("\n=== BOOSTEROID BINARY STRINGS (FILTERED) ===");
+            string userProf = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            var bins = new List<string>();
+            foreach (string root in new[] { Path.Combine(userProf, "boosteroid-experience"), @"C:\Users\user\boosteroid-experience" }.Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                if (!Directory.Exists(root)) continue;
+                try
+                {
+                    foreach (string name in new[] { "main.exe", "LaunchersHelper.exe", "DXGCap.exe" })
+                    {
+                        string p = Path.Combine(root, name);
+                        if (File.Exists(p)) bins.Add(p);
+                    }
+                    foreach (string f in Directory.GetFiles(root, "*.dll").Take(5))
+                        bins.Add(f);
+                }
+                catch { }
+            }
+
+            foreach (string bin in bins.Distinct(StringComparer.OrdinalIgnoreCase).Take(6))
+            {
+                sb.AppendLine("--- BIN: " + Path.GetFileName(bin) + " (" + FormatBytes(new FileInfo(bin).Length) + ") ---");
+                try
+                {
+                    byte[] raw;
+                    using (var fs = new FileStream(bin, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                    {
+                        int cap = (int)Math.Min(fs.Length, 8 * 1024 * 1024);
+                        raw = new byte[cap];
+                        int off = 0;
+                        while (off < cap)
+                        {
+                            int n = fs.Read(raw, off, cap - off);
+                            if (n <= 0) break;
+                            off += n;
+                        }
+                    }
+
+                    var hits = new HashSet<string>(StringComparer.Ordinal);
+                    ExtractFilteredAsciiStrings(raw, hits, 90);
+                    ExtractFilteredUtf16Strings(raw, hits, 120);
+                    foreach (string h in hits.Take(120))
+                        sb.AppendLine("  " + h);
+                }
+                catch (Exception ex) { sb.AppendLine("  ERR: " + ex.Message); }
+            }
         }
 
-        static void AppendSingleEventLog(StringBuilder sb, string logName, DateTime cutoffUtc, int maxEntries, bool includePowerSvcIds)
+        static bool IsInterestingBinaryString(string s)
+        {
+            if (string.IsNullOrEmpty(s) || s.Length < 6 || s.Length > 200) return false;
+            string l = s.ToLowerInvariant();
+            return l.Contains("http://") || l.Contains("https://") || l.Contains("ws://") || l.Contains("wss://") ||
+                   l.Contains(@"\\.\pipe\") || l.Contains("idle") || l.Contains("timeout") || l.Contains("heartbeat") ||
+                   l.Contains("session") || l.Contains("terminat") || l.Contains("shutdown") || l.Contains("disconnect") ||
+                   l.Contains("steam") || l.Contains("launcher") || l.Contains("blacklist") || l.Contains("whitelist") ||
+                   l.Contains("filebeat") || l.Contains("boosteroid") || l.Contains("dxgcap") || l.Contains("qemu") ||
+                   l.Contains("tvn") || l.Contains(".exe") || l.Contains("hklm") || l.Contains("hkcu") ||
+                   l.Contains("software\\") || l.Contains("dns") || l.Contains("kill") || l.Contains("suspend");
+        }
+
+        static void ExtractFilteredAsciiStrings(byte[] data, HashSet<string> hits, int maxHits)
+        {
+            var cur = new StringBuilder(128);
+            for (int i = 0; i < data.Length && hits.Count < maxHits; i++)
+            {
+                byte b = data[i];
+                if (b >= 32 && b < 127)
+                {
+                    if (cur.Length < 220) cur.Append((char)b);
+                }
+                else
+                {
+                    if (cur.Length >= 6)
+                    {
+                        string s = cur.ToString().Trim();
+                        if (IsInterestingBinaryString(s)) hits.Add(s);
+                    }
+                    cur.Clear();
+                }
+            }
+        }
+
+        static void ExtractFilteredUtf16Strings(byte[] data, HashSet<string> hits, int maxHits)
+        {
+            var cur = new StringBuilder(128);
+            for (int i = 0; i + 1 < data.Length && hits.Count < maxHits; i += 2)
+            {
+                byte lo = data[i], hi = data[i + 1];
+                if (hi == 0 && lo >= 32 && lo < 127)
+                {
+                    if (cur.Length < 220) cur.Append((char)lo);
+                }
+                else
+                {
+                    if (cur.Length >= 6)
+                    {
+                        string s = cur.ToString().Trim();
+                        if (IsInterestingBinaryString(s)) hits.Add(s);
+                    }
+                    cur.Clear();
+                }
+            }
+        }
+
+        static void AppendKeyProcessDetails(StringBuilder sb)
+        {
+            sb.AppendLine("\n=== KEY PROCESS MODULES (NON-SYSTEM) & WINDOWS ===");
+            var interestingNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "main", "DXGCap", "LaunchersHelper", "filebeat", "steam", "steamservice", "Brawlhalla", "guest-agent", "tvnserver"
+            };
+            var windowPids = new HashSet<int>();
+            string sysRoot = (Environment.GetFolderPath(Environment.SpecialFolder.Windows) ?? @"C:\Windows").ToLowerInvariant();
+
+            foreach (var p in Process.GetProcesses().Where(x => interestingNames.Contains(x.ProcessName)))
+            {
+                try
+                {
+                    windowPids.Add(p.Id);
+                    var mods = new List<string>();
+                    try
+                    {
+                        foreach (ProcessModule m in p.Modules)
+                        {
+                            string fn = m.FileName ?? "";
+                            if (fn.ToLowerInvariant().StartsWith(sysRoot + @"\system32") ||
+                                fn.ToLowerInvariant().StartsWith(sysRoot + @"\syswow64") ||
+                                fn.ToLowerInvariant().StartsWith(sysRoot + @"\winsxs"))
+                                continue;
+                            mods.Add(Path.GetFileName(fn) + " (" + fn + ")");
+                        }
+                    }
+                    catch (Exception ex) { mods.Add("modsERR:" + ex.Message); }
+                    sb.AppendLine(string.Format("MODS {0} (PID {1}): {2}", p.ProcessName, p.Id, mods.Count == 0 ? "(only OS DLLs)" : string.Join(" | ", mods.Take(35))));
+                }
+                catch { }
+                finally { try { p.Dispose(); } catch { } }
+            }
+
+            try
+            {
+                windowPids.Add(Process.GetCurrentProcess().Id);
+                foreach (string w in NativeMethods.GetWindowsSummaryForPids(windowPids))
+                    sb.AppendLine("WIN " + w);
+            }
+            catch { }
+        }
+
+        static void AppendEnvironmentAndPolicies(StringBuilder sb)
+        {
+            sb.AppendLine("\n=== SERVICE CONFIGS, POLICIES, ENV & FIREWALL RULES ===");
+            foreach (string svc in new[] { "filebeat", "QEMU-GA", "tvnserver", "spice-agent", "Steam Client Service" })
+            {
+                try
+                {
+                    using (var k = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\" + svc, false))
+                    {
+                        if (k == null) continue;
+                        sb.AppendLine(string.Format("SVC_REG {0}: Start={1} Type={2} ImagePath={3} HasFailureActions={4}",
+                            svc, k.GetValue("Start"), k.GetValue("Type"), k.GetValue("ImagePath"), k.GetValue("FailureActions") != null));
+                    }
+                }
+                catch { }
+            }
+
+            foreach (var spec in new[]
+            {
+                Tuple.Create(Registry.LocalMachine, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", "HKLM\\Policies\\System"),
+                Tuple.Create(Registry.CurrentUser, @"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer", "HKCU\\Policies\\Explorer"),
+                Tuple.Create(Registry.CurrentUser, @"Software\Microsoft\Windows\CurrentVersion\Policies\System", "HKCU\\Policies\\System"),
+                Tuple.Create(Registry.LocalMachine, @"SOFTWARE\Policies\Microsoft\Windows Defender", "HKLM\\Policies\\Defender"),
+                Tuple.Create(Registry.LocalMachine, @"SOFTWARE\Policies\Microsoft\Windows\System", "HKLM\\Policies\\WinSystem")
+            })
+            {
+                AppendRunKey(sb, spec.Item1, spec.Item2, spec.Item3);
+            }
+
+            // Environment variables matching interesting prefixes
+            try
+            {
+                var envList = new List<string>();
+                foreach (System.Collections.DictionaryEntry de in Environment.GetEnvironmentVariables())
+                {
+                    string k = Convert.ToString(de.Key) ?? "";
+                    string kl = k.ToLowerInvariant();
+                    if (kl.Contains("steam") || kl.Contains("boost") || kl.Contains("qemu") || kl.Contains("proxy") || kl.Contains("dns") || kl.Contains("user") || kl.Contains("temp"))
+                        envList.Add(k + "=" + Convert.ToString(de.Value));
+                }
+                sb.AppendLine("ENV: " + string.Join(" | ", envList.OrderBy(x => x).Take(25)));
+            }
+            catch { }
+
+            // Filtered firewall block/DNS/Steam/Boosteroid rules
+            try
+            {
+                string fwOut = RunText("netsh.exe", "advfirewall firewall show rule name=all", 5000);
+                var blocks = fwOut.Split(new[] { "\r\n\r\n", "\n\n" }, StringSplitOptions.RemoveEmptyEntries);
+                int fwShown = 0;
+                foreach (string b in blocks)
+                {
+                    if (fwShown >= 25) break;
+                    string bl = b.ToLowerInvariant();
+                    if ((bl.Contains("block") || bl.Contains("bloquear")) &&
+                        (bl.Contains("53") || bl.Contains("dns") || bl.Contains("udp") || bl.Contains("tcp") ||
+                         bl.Contains("boost") || bl.Contains("steam") || bl.Contains("waterfox") || bl.Contains("edge")))
+                    {
+                        sb.AppendLine("FW_RULE: " + b.Replace("\r", " ").Replace("\n", " | ").Trim());
+                        fwShown++;
+                    }
+                }
+                if (fwShown == 0) sb.AppendLine("FW_RULE: (no matching block rules)");
+            }
+            catch { }
+        }
+
+        static void AppendEventLogs(StringBuilder sb)
+        {
+            sb.AppendLine("\n=== RECENT WINDOWS EVENT LOGS (<=2h) ===");
+            AppendChannelEvents(sb, "Application", "*[System[TimeCreated[timediff(@SystemTime) <= 7200000] and (Level=1 or Level=2 or Level=3)]]", 20);
+            AppendChannelEvents(sb, "System", "*[System[TimeCreated[timediff(@SystemTime) <= 7200000] and (Level=1 or Level=2 or Level=3 or EventID=1074 or EventID=6005 or EventID=6006 or EventID=6008 or EventID=41 or EventID=42 or EventID=107 or EventID=7031 or EventID=7034)]]", 25);
+            AppendChannelEvents(sb, "Microsoft-Windows-TerminalServices-LocalSessionManager/Operational", "*[System[TimeCreated[timediff(@SystemTime) <= 7200000]]]", 15);
+            AppendChannelEvents(sb, "Microsoft-Windows-DNS-Client/Operational", "*[System[TimeCreated[timediff(@SystemTime) <= 7200000] and (Level=1 or Level=2 or Level=3 or EventID=1014 or EventID=3008)]]", 15);
+        }
+
+        static void AppendChannelEvents(StringBuilder sb, string channel, string xpath, int maxEntries)
         {
             try
             {
-                using (var el = new EventLog(logName))
+                var q = new EventLogQuery(channel, PathType.LogName, xpath) { ReverseDirection = true };
+                using (var reader = new EventLogReader(q))
                 {
-                    int total = el.Entries.Count;
                     int shown = 0;
-                    for (int i = total - 1; i >= 0 && shown < maxEntries; i--)
+                    EventRecord rec;
+                    while ((rec = reader.ReadEvent()) != null && shown < maxEntries)
                     {
-                        EventLogEntry e = el.Entries[i];
-                        if (e.TimeGenerated.ToUniversalTime() < cutoffUtc) break;
-
-                        long id = e.InstanceId & 0xFFFF;
-                        bool interesting =
-                            e.EntryType == EventLogEntryType.Error ||
-                            e.EntryType == EventLogEntryType.Warning ||
-                            (includePowerSvcIds && (id == 1074 || id == 6005 || id == 6006 || id == 6008 || id == 41 || id == 42 || id == 107 || id == 7031 || id == 7034 || id == 7036 || id == 1014));
-
-                        if (!interesting) continue;
-                        string msg = (e.Message ?? "").Replace("\r", " ").Replace("\n", " ").Trim();
-                        if (msg.Length > 260) msg = msg.Substring(0, 260) + "...";
-                        sb.AppendLine(string.Format("[{0} {1:HH:mm:ss}] {2} ID={3} Src={4}: {5}",
-                            logName, e.TimeGenerated.ToUniversalTime(), e.EntryType, id, e.Source, msg));
-                        shown++;
+                        using (rec)
+                        {
+                            string msg = "";
+                            try { msg = rec.FormatDescription() ?? ""; } catch { }
+                            msg = msg.Replace("\r", " ").Replace("\n", " ").Trim();
+                            if (msg.Length > 260) msg = msg.Substring(0, 260) + "...";
+                            sb.AppendLine(string.Format("[{0} {1:HH:mm:ss}] {2} ID={3} Src={4}: {5}",
+                                channel, (rec.TimeCreated ?? DateTime.MinValue).ToUniversalTime(), rec.LevelDisplayName ?? rec.Level.ToString(), rec.Id, rec.ProviderName, msg));
+                            shown++;
+                        }
                     }
-                    if (shown == 0) sb.AppendLine("[" + logName + "] (no matching recent entries)");
+                    if (shown == 0) sb.AppendLine("[" + channel + "] (no matching recent entries)");
                 }
             }
             catch (Exception ex)
             {
-                sb.AppendLine("[" + logName + "] ERR: " + ex.Message);
+                sb.AppendLine("[" + channel + "] ERR: " + ex.Message);
             }
         }
 
