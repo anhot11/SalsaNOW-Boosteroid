@@ -156,41 +156,53 @@ namespace SalsaNOW
         public static string BuildReport(string globalDirectory, string exePath, long elapsedMs, string stageTag = "boot", string activeFlags = null)
         {
             var sb = new StringBuilder(32768);
-            bool deepSnapshot = string.Equals(stageTag, "pre", StringComparison.OrdinalIgnoreCase) ||
-                                string.Equals(stageTag, "boot", StringComparison.OrdinalIgnoreCase) ||
-                                string.Equals(stageTag, "manual", StringComparison.OrdinalIgnoreCase);
+            bool isPre = string.Equals(stageTag, "pre", StringComparison.OrdinalIgnoreCase);
+            bool isBoot = string.Equals(stageTag, "boot", StringComparison.OrdinalIgnoreCase);
+            bool isForensics = string.Equals(stageTag, "forensics", StringComparison.OrdinalIgnoreCase) ||
+                               string.Equals(stageTag, "manual", StringComparison.OrdinalIgnoreCase);
+            bool deepSnapshot = isBoot || isForensics;
 
             AppendSystemHeader(sb, globalDirectory, exePath, elapsedMs, stageTag, activeFlags);
-            if (deepSnapshot)
+            if (isForensics)
             {
                 AppendPrivilegesAndProbes(sb, globalDirectory, exePath);
                 AppendDrivesAndFolders(sb, globalDirectory);
+            }
+            else if (isBoot)
+            {
+                AppendPrivilegesAndProbes(sb, globalDirectory, exePath);
+                AppendDrivesOnly(sb);
             }
             else
             {
                 AppendDrivesOnly(sb);
             }
 
-            if (string.Equals(stageTag, "pre", StringComparison.OrdinalIgnoreCase) || deepSnapshot)
+            if (isPre || isForensics)
                 AppendBoosteroidState(sb);
             else
                 AppendBoosteroidLogsTail(sb);
 
-            if (string.Equals(stageTag, "pre", StringComparison.OrdinalIgnoreCase))
+            // Heavy 24MB binary scan runs in background [forensics] (or in [pre] only if --cleanup will delete binaries)
+            if (isForensics || (isPre && activeFlags != null && activeFlags.IndexOf("--cleanup", StringComparison.OrdinalIgnoreCase) >= 0))
                 AppendBoosteroidBinaryStrings(sb);
 
-            AppendSteamTelemetry(sb, deepSnapshot, exePath);
+            AppendSteamTelemetry(sb, isPre || deepSnapshot, exePath);
             AppendWaterfoxState(sb, globalDirectory);
             AppendNetworkTelemetry(sb, stageTag);
             AppendProcessesWithCommandLines(sb);
 
-            if (deepSnapshot)
+            if (isForensics)
             {
                 AppendKeyProcessDetails(sb);
                 AppendEnvironmentAndPolicies(sb);
                 AppendEventLogs(sb);
                 AppendAutorunsAndTasks(sb);
                 AppendInterestingServices(sb);
+            }
+            else if (isPre || isBoot)
+            {
+                AppendFastPoliciesSnapshot(sb);
             }
 
             sb.AppendLine("\n=== TIMELINE WATCH LOG ===");
@@ -199,6 +211,16 @@ namespace SalsaNOW
             sb.AppendLine("\n=== RUNTIME LOG ===");
             sb.AppendLine(SalsaLogger.GetHistory());
             return SanitizeText(sb.ToString());
+        }
+
+        static void AppendFastPoliciesSnapshot(StringBuilder sb)
+        {
+            sb.AppendLine("\n=== WINLOGON & POLICIES (FAST) ===");
+            AppendRegVal(sb, Registry.CurrentUser, @"Software\Microsoft\Windows NT\CurrentVersion\Winlogon", "HKCU\\Winlogon");
+            AppendRegVal(sb, Registry.LocalMachine, @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon", "HKLM\\Winlogon");
+            AppendRunKey(sb, Registry.CurrentUser, @"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer", "HKCU\\Policies\\Explorer");
+            AppendRunKey(sb, Registry.CurrentUser, @"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer\DisallowRun", "HKCU\\Policies\\DisallowRun");
+            AppendRunKey(sb, Registry.CurrentUser, @"Software\Microsoft\Windows\CurrentVersion\Policies\System", "HKCU\\Policies\\System");
         }
 
         static void AppendSystemHeader(StringBuilder sb, string globalDirectory, string exePath, long elapsedMs, string stageTag, string activeFlags)
@@ -511,10 +533,22 @@ namespace SalsaNOW
                 if (!Directory.Exists(sa)) continue;
                 try
                 {
-                    var acfs = Directory.GetFiles(sa, "appmanifest_*.acf");
-                    sb.AppendLine("ACF dir " + sa + ": count=" + acfs.Length);
-                    foreach (string acf in acfs.Take(40))
-                        sb.AppendLine("  " + ParseAcfSummary(acf));
+                    var allAcfs = Directory.GetFiles(sa, "appmanifest_*.acf");
+                    var realAcfs = new List<FileInfo>();
+                    int emptyAcfs = 0;
+                    foreach (string acf in allAcfs)
+                    {
+                        try
+                        {
+                            var fi = new FileInfo(acf);
+                            if (fi.Length == 0) emptyAcfs++;
+                            else realAcfs.Add(fi);
+                        }
+                        catch { }
+                    }
+                    sb.AppendLine(string.Format("ACF dir {0}: total={1}, nonZero={2}, zeroStubs={3}", sa, allAcfs.Length, realAcfs.Count, emptyAcfs));
+                    foreach (FileInfo fi in realAcfs.OrderByDescending(x => x.LastWriteTimeUtc).Take(30))
+                        sb.AppendLine("  " + ParseAcfSummary(fi.FullName));
                 }
                 catch { }
             }
@@ -1230,7 +1264,14 @@ namespace SalsaNOW
                 int zeroCount = 0;
                 foreach (string d in Directory.GetDirectories(commonDir))
                 {
-                    long sz = EstimateDirSize(d, 200);
+                    bool hasEntries = false;
+                    try { hasEntries = Directory.EnumerateFileSystemEntries(d).Any(); } catch { }
+                    if (!hasEntries)
+                    {
+                        zeroCount++;
+                        continue;
+                    }
+                    long sz = EstimateDirSize(d, 80);
                     if (sz > 0) nonZero.Add(Path.GetFileName(d) + "/ (" + FormatBytes(sz) + ")");
                     else zeroCount++;
                 }

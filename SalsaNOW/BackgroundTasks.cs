@@ -227,7 +227,21 @@ namespace SalsaNOW
             {
                 try { Registry.CurrentUser.DeleteSubKeyTree(subKey, false); } catch { }
             }
-            SalsaLogger.Info("Cleared HKCU Explorer/System policy restrictions.");
+            try
+            {
+                using (var hklmExp = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer", true))
+                {
+                    if (hklmExp != null)
+                    {
+                        foreach (string valName in new[] { "NoDesktop", "NoRun", "DisallowRun", "NoDrives", "NoControlPanel", "NoClose" })
+                        {
+                            try { hklmExp.DeleteValue(valName, false); } catch { }
+                        }
+                    }
+                }
+            }
+            catch { }
+            SalsaLogger.Info("Cleared HKCU/HKLM Explorer policy restrictions.");
         }
 
         public static async Task CloseHandlesLaunchersHelper(CancellationToken token)

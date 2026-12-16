@@ -164,6 +164,8 @@ namespace SalsaNOW
                 {
                     if (!string.IsNullOrEmpty(secondaryDns))
                         RunQuiet("netsh.exe", "interface ipv4 add dns name=\"" + quoted + "\" address=" + secondaryDns + " index=2 validate=no");
+                    if (ipProps.DnsAddresses.Any(x => x.AddressFamily == AddressFamily.InterNetworkV6))
+                        RunQuiet("netsh.exe", "interface ipv6 delete dnsservers name=\"" + quoted + "\" all");
                     SalsaLogger.Info("Set DNS " + primaryDns + (secondaryDns != null ? " / " + secondaryDns : "") + " on adapter: " + name);
                     updated++;
                 }
@@ -326,51 +328,70 @@ namespace SalsaNOW
             string[] dohEndpoints = new[]
             {
                 "https://1.1.1.1/dns-query",
-                "https://8.8.8.8/dns-query"
+                "https://8.8.8.8/dns-query",
+                "https://1.0.0.1/dns-query"
             };
 
             foreach (string ep in dohEndpoints)
             {
+                HttpWebRequest req = null;
                 try
                 {
-                    var req = (HttpWebRequest)WebRequest.Create(ep);
+                    req = (HttpWebRequest)WebRequest.Create(ep);
                     req.Method = "POST";
                     req.ContentType = "application/dns-message";
                     req.Accept = "application/dns-message";
                     req.UserAgent = BrowserUa;
-                    req.Timeout = 4000;
-                    req.ReadWriteTimeout = 4000;
+                    req.KeepAlive = true;
+                    req.Timeout = 2200;
+                    req.ReadWriteTimeout = 2200;
                     req.ContentLength = query.Length;
 
-                    using (Stream rs = await req.GetRequestStreamAsync().ConfigureAwait(false))
+                    var ioTask = SendAndReadDohWireAsync(req, query);
+                    var done = await Task.WhenAny(ioTask, Task.Delay(2500)).ConfigureAwait(false);
+                    if (done != ioTask)
                     {
-                        await rs.WriteAsync(query, 0, query.Length).ConfigureAwait(false);
+                        try { req.Abort(); } catch { }
+                        continue;
                     }
 
-                    using (var resp = (HttpWebResponse)(await req.GetResponseAsync().ConfigureAwait(false)))
-                    using (var ms = new MemoryStream())
+                    byte[] reply = await ioTask.ConfigureAwait(false);
+                    if (reply != null && reply.Length >= 12)
                     {
-                        Stream s = resp.GetResponseStream();
-                        if (s != null) await s.CopyToAsync(ms, 8192).ConfigureAwait(false);
-                        byte[] reply = ms.ToArray();
-                        if (reply.Length >= 12)
+                        reply[0] = query[0];
+                        reply[1] = query[1];
+                        if (WireCache.Count > 1024) WireCache.Clear();
+                        WireCache[key] = new CachedWireResponse
                         {
-                            reply[0] = query[0];
-                            reply[1] = query[1];
-                            if (WireCache.Count > 1024) WireCache.Clear();
-                            WireCache[key] = new CachedWireResponse
-                            {
-                                Data = (byte[])reply.Clone(),
-                                ExpiresUtc = DateTime.UtcNow.AddSeconds(60)
-                            };
-                            return reply;
-                        }
+                            Data = (byte[])reply.Clone(),
+                            ExpiresUtc = DateTime.UtcNow.AddSeconds(180)
+                        };
+                        return reply;
                     }
                 }
-                catch { }
+                catch
+                {
+                    try { if (req != null) req.Abort(); } catch { }
+                }
             }
 
             return null;
+        }
+
+        private static async Task<byte[]> SendAndReadDohWireAsync(HttpWebRequest req, byte[] query)
+        {
+            using (Stream rs = await req.GetRequestStreamAsync().ConfigureAwait(false))
+            {
+                await rs.WriteAsync(query, 0, query.Length).ConfigureAwait(false);
+            }
+
+            using (var resp = (HttpWebResponse)(await req.GetResponseAsync().ConfigureAwait(false)))
+            using (var ms = new MemoryStream())
+            {
+                Stream s = resp.GetResponseStream();
+                if (s != null) await s.CopyToAsync(ms, 8192).ConfigureAwait(false);
+                return ms.ToArray();
+            }
         }
 
         private static int RunQuiet(string exe, string args)

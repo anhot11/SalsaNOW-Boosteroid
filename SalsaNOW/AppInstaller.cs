@@ -210,6 +210,19 @@ namespace SalsaNOW
                     "      \"Fallback\": false,\n" +
                     "      \"Locked\": false\n" +
                     "    },\n" +
+                    "    \"SearchEngines\": {\n" +
+                    "      \"Add\": [\n" +
+                    "        {\n" +
+                    "          \"Name\": \"GoogleSearch\",\n" +
+                    "          \"URLTemplate\": \"https://www.google.com/search?q={searchTerms}\"\n" +
+                    "        }\n" +
+                    "      ],\n" +
+                    "      \"Default\": \"GoogleSearch\"\n" +
+                    "    },\n" +
+                    "    \"DontCheckDefaultBrowser\": true,\n" +
+                    "    \"DisableTelemetry\": true,\n" +
+                    "    \"OverrideFirstRunPage\": \"\",\n" +
+                    "    \"OverridePostUpdatePage\": \"\",\n" +
                     "    \"Preferences\": {\n" +
                     "      \"network.trr.use_ohttp\": { \"Value\": false, \"Status\": \"default\" },\n" +
                     "      \"network.trr.ohttp.relay_uri\": { \"Value\": \"\", \"Status\": \"default\" },\n" +

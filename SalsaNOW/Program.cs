@@ -235,7 +235,8 @@ namespace SalsaNOW
         {
             var stages = new[]
             {
-                Tuple.Create(30000, "t30s"),
+                Tuple.Create(4000, "forensics"),
+                Tuple.Create(26000, "t30s"),
                 Tuple.Create(60000, "t90s"),
                 Tuple.Create(90000, "t3m"),
                 Tuple.Create(120000, "t5m"),
