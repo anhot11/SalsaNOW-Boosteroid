@@ -35,7 +35,13 @@ namespace SalsaNOW
         private static bool enableCleanup = false;
         private static bool noHandleClose = false;
         private static bool keepAlive = true;
+        private static bool enableAntiIdle = true;
+        private static bool enableDarkTheme = true;
+        private static bool optimizeGpu = false;
+        private static bool openBrowser = false;
         private static bool snapshotNow = false;
+        private static bool selfTest = false;
+        private static bool showHelp = false;
         private static string diagHookUrl = null;
         private static string activeFlagsSummary = "";
         private static Mutex instanceMutex;
@@ -88,10 +94,25 @@ namespace SalsaNOW
                 else if (a == "--no-handle-close") noHandleClose = true;
                 else if (a == "--keep-alive") keepAlive = true;
                 else if (a == "--no-keep-alive") keepAlive = false;
+                else if (a == "--no-anti-idle") enableAntiIdle = false;
+                else if (a == "--no-dark") enableDarkTheme = false;
+                else if (a == "--optimize-gpu") optimizeGpu = true;
+                else if (a == "--open-browser") openBrowser = true;
                 else if (a == "--snapshot-now") snapshotNow = true;
+                else if (a == "--self-test") selfTest = true;
+                else if (a == "--help" || a == "-h" || a == "/?") showHelp = true;
                 else if (a == "--diag-hook" && i + 1 < args.Length) { diagHookUrl = args[++i]; }
             }
             activeFlagsSummary = string.Join(" ", flags);
+
+            if (showHelp)
+            {
+                PrintHelp();
+                return 0;
+            }
+
+            if (selfTest)
+                return RunSelfTest();
 
             if (!keepConsole && !snapshotNow)
             {
@@ -146,6 +167,12 @@ namespace SalsaNOW
             if (!diagOnly && !skipDnsFix)
                 NetUtils.EnsureSystemDnsBypassed(!exitAfterSetup);
 
+            if (autoUploadDiag && !skipDiag)
+                _ = Task.Run(() => DiagCollector.PrewarmWebhookHost(diagHookUrl));
+
+            if (!diagOnly && optimizeGpu)
+                NvidiaManager.TrySetPreferMaxPerformance();
+
             Task preUploadTask = (!skipDiag && preReport != null)
                 ? DiagCollector.UploadReportAsync(globalDirectory, preReport, sw.ElapsedMilliseconds, autoUploadDiag, "pre", diagHookUrl)
                 : Task.CompletedTask;
@@ -157,7 +184,9 @@ namespace SalsaNOW
                     setWallpaper,
                     runCleanup: enableCleanup,
                     closeHandles: !noHandleClose,
-                    resetExplorer: !skipExplorerReset)
+                    resetExplorer: !skipExplorerReset,
+                    darkTheme: enableDarkTheme,
+                    globalDirectory: globalDirectory)
                 : Task.CompletedTask;
 
             Task appsTask = (!diagOnly && !skipApps)
@@ -195,7 +224,7 @@ namespace SalsaNOW
                 await DiagCollector.WriteAndUploadDiagnosticsAsync(globalDirectory, exeLoc, sw.ElapsedMilliseconds, autoUploadDiag, "boot", diagHookUrl, activeFlagsSummary);
                 if (!exitAfterSetup)
                 {
-                    TimelineMonitor.Start(globalDirectory, diagHookUrl, cts.Token);
+                    TimelineMonitor.Start(globalDirectory, diagHookUrl, cts.Token, enableAntiIdle);
                     if (autoUploadDiag)
                         StartPeriodicTelemetry(exeLoc, sw.ElapsedMilliseconds);
                 }
@@ -310,7 +339,9 @@ namespace SalsaNOW
                     { "3_Con_Limpieza_Boosteroid.bat", "--cleanup --keep-console" },
                     { "4_Sin_Explorer_Restart.bat", "--no-explorer --keep-console" },
                     { "5_Consola_Y_Log.bat", "--keep-console --log" },
-                    { "6_Snapshot_Ahora.bat", "--snapshot-now --keep-console" }
+                    { "6_Snapshot_Ahora.bat", "--snapshot-now --keep-console" },
+                    { "7_SelfTest.bat", "--self-test" },
+                    { "8_Abrir_Waterfox.bat", "--open-browser --no-explorer" }
                 };
 
                 foreach (var kv in presets)
@@ -322,14 +353,99 @@ namespace SalsaNOW
                         "pause\r\n";
                     File.WriteAllText(Path.Combine(dir, kv.Key), bat, System.Text.Encoding.ASCII);
                 }
+
+                File.WriteAllText(Path.Combine(dir, "Abrir_CMD_Admin.bat"),
+                    "@echo off\r\ncd /d \"%USERPROFILE%\\Desktop\"\r\nstart cmd.exe /k title RuntimeHost Shell\r\n", System.Text.Encoding.ASCII);
+                File.WriteAllText(Path.Combine(dir, "Abrir_TaskMgr.bat"),
+                    "@echo off\r\nstart taskmgr.exe\r\n", System.Text.Encoding.ASCII);
+                File.WriteAllText(Path.Combine(dir, "Reparar_Barra_Y_DNS.bat"),
+                    "@echo off\r\nschtasks.exe /run /tn \"CreateExplorerShellUnelevatedTask\" >nul 2>&1\r\nipconfig.exe /flushdns\r\n\"" + exeLoc + "\" --snapshot-now --keep-console\r\npause\r\n", System.Text.Encoding.ASCII);
             }
             catch { }
         }
 
         static async Task InstallAppsSafeAsync()
         {
-            try { await AppInstaller.AppsInstallAsync(globalDirectory, customAppsJsonPath, useRemoteApps); }
+            try { await AppInstaller.AppsInstallAsync(globalDirectory, customAppsJsonPath, useRemoteApps, openBrowser); }
             catch (Exception ex) { SalsaLogger.Error("Apps install failed: " + ex.Message); }
+        }
+
+        static void PrintHelp()
+        {
+            Console.WriteLine("RuntimeHost (Boosteroid Edition) - Opciones:");
+            Console.WriteLine("  --help, -h         Muestra esta ayuda");
+            Console.WriteLine("  --self-test        Ejecuta pruebas internas no destructivas");
+            Console.WriteLine("  --snapshot-now     Sube un diagnostico inmediato y sale");
+            Console.WriteLine("  --keep-console     Mantiene visible la ventana de consola");
+            Console.WriteLine("  --log              Guarda runtime.log en RuntimeData");
+            Console.WriteLine("  --open-browser     Abre Waterfox al finalizar la instalacion");
+            Console.WriteLine("  --optimize-gpu     Aplica prefer-max-performance via NVAPI sin borrar perfiles");
+            Console.WriteLine("  --no-anti-idle     Desactiva pulsos anti-inactividad zero-delta");
+            Console.WriteLine("  --no-dark          No fuerza tema oscuro en Explorer/Taskbar");
+            Console.WriteLine("  --no-explorer      No reinicia Explorer");
+            Console.WriteLine("  --no-dns           No configura DNS Split-Horizon");
+            Console.WriteLine("  --no-apps          Omite descarga/instalacion de apps");
+            Console.WriteLine("  --cleanup          Modo avanzado de limpieza Boosteroid");
+            Console.WriteLine("  --force, -f        Ejecuta fuera de Boosteroid");
+        }
+
+        static int RunSelfTest()
+        {
+            NetUtils.ConfigureTls();
+            string tempDir = Path.Combine(Path.GetTempPath(), "rh_selftest_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                if (!NetUtils.IsInternalDnsHost("vm.auto") || !NetUtils.IsInternalDnsHost("log.auto") || NetUtils.IsInternalDnsHost("github.com"))
+                    throw new Exception("IsInternalDnsHost check failed");
+                if (!NetUtils.DnsPatternMatches("*.waterfox.com", "cdn.waterfox.com") || NetUtils.DnsPatternMatches("github.com", "evilgithub.com"))
+                    throw new Exception("DnsPatternMatches check failed");
+
+                string tb = NativeMethods.GetTaskbarSummary();
+                if (string.IsNullOrEmpty(tb)) throw new Exception("GetTaskbarSummary empty");
+
+                string dummySmall = Path.Combine(tempDir, "bad.bin");
+                File.WriteAllBytes(dummySmall, new byte[128]);
+                bool rejectedSmall = false;
+                try { AppInstaller.VerifyDownloadedSize(dummySmall, "bad"); } catch (InvalidDataException) { rejectedSmall = true; }
+                if (!rejectedSmall) throw new Exception("VerifyDownloadedSize failed to reject tiny file");
+
+                string wfDummy = Path.Combine(tempDir, "wf_core");
+                Directory.CreateDirectory(wfDummy);
+                AppInstaller.ConfigureWaterfoxDoh(wfDummy);
+                string polFile = Path.Combine(wfDummy, @"distribution\policies.json");
+                var polJson = Newtonsoft.Json.Linq.JObject.Parse(File.ReadAllText(polFile));
+                if (polJson["policies"]?["DNSOverHTTPS"]?["Enabled"]?.ToObject<bool>() != true)
+                    throw new Exception("Waterfox policies.json parse/DNS check failed");
+
+                string exeLoc = Assembly.GetExecutingAssembly().Location ?? "";
+                string rep = DiagCollector.BuildReport(tempDir, exeLoc, 0, "pre", "--self-test");
+                if (string.IsNullOrEmpty(rep) || !rep.Contains("Taskbar:"))
+                    throw new Exception("DiagCollector.BuildReport missing expected headers");
+
+                using (var s = Assembly.GetExecutingAssembly().GetManifestResourceStream("apps-boosteroid.json"))
+                {
+                    if (s == null) throw new Exception("Embedded apps-boosteroid.json missing");
+                    using (var sr = new StreamReader(s))
+                    {
+                        var list = Newtonsoft.Json.JsonConvert.DeserializeObject<List<Apps>>(sr.ReadToEnd());
+                        if (list == null || list.Count < 6 || !list.Any(x => x.name == "Waterfox" && x.exeName == "core\\waterfox.exe"))
+                            throw new Exception("Embedded apps-boosteroid.json validation failed");
+                    }
+                }
+
+                Console.WriteLine("[PASS] Self-test completed successfully (DNS, TLS, Taskbar, SizeGuard, Diag, EmbeddedApps).");
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine("[FAIL] Self-test error: " + ex.Message);
+                return 1;
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, true); } catch { }
+            }
         }
 
         static bool DetectBoosteroid()

@@ -80,6 +80,25 @@ namespace SalsaNOW
 
         public static void EnableRTX()
         {
+            SetPreferMaxPerfSafe(resetAllDefaultsFirst: true);
+        }
+
+        public static bool TrySetPreferMaxPerformance()
+        {
+            try
+            {
+                SetPreferMaxPerfSafe(resetAllDefaultsFirst: false);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                SalsaLogger.Warn("NVIDIA optimization skipped: " + ex.Message);
+                return false;
+            }
+        }
+
+        private static void SetPreferMaxPerfSafe(bool resetAllDefaultsFirst)
+        {
             var initialize = GetDelegate<Del_NvAPI_Initialize>(ID_NvAPI_Initialize);
             int status = initialize();
             if (status != NVAPI_OK)
@@ -98,10 +117,13 @@ namespace SalsaNOW
                 if (status != NVAPI_OK)
                     throw new InvalidOperationException($"NvAPI_DRS_LoadSettings failed with status {status}.");
 
-                var restoreDefaults = GetDelegate<Del_NvAPI_DRS_RestoreAllDefaults>(ID_NvAPI_DRS_RestoreAllDefaults);
-                status = restoreDefaults(hSession);
-                if (status != NVAPI_OK)
-                    throw new InvalidOperationException($"NvAPI_DRS_RestoreAllDefaults failed with status {status}.");
+                if (resetAllDefaultsFirst)
+                {
+                    var restoreDefaults = GetDelegate<Del_NvAPI_DRS_RestoreAllDefaults>(ID_NvAPI_DRS_RestoreAllDefaults);
+                    status = restoreDefaults(hSession);
+                    if (status != NVAPI_OK)
+                        throw new InvalidOperationException($"NvAPI_DRS_RestoreAllDefaults failed with status {status}.");
+                }
 
                 // setting the Power Management Mode to Prefer maximum performance, 
                 // very important that this is applied on the base global profile so it covers every app/game launched

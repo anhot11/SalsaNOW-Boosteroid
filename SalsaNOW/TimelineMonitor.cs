@@ -32,7 +32,7 @@ namespace SalsaNOW
             "main", "DXGCap", "LaunchersHelper", "steam", "Brawlhalla", "guest-agent", "tvnserver", "WerFault"
         };
 
-        public static void Start(string globalDirectory, string diagHookUrl, CancellationToken token)
+        public static void Start(string globalDirectory, string diagHookUrl, CancellationToken token, bool enableAntiIdle = true)
         {
             if (Interlocked.Exchange(ref _started, 1) != 0) return;
 
@@ -43,7 +43,7 @@ namespace SalsaNOW
             }
             catch { }
 
-            Record("TimelineMonitor started (2s interval).");
+            Record("TimelineMonitor started (2s interval, antiIdle=" + enableAntiIdle + ").");
 
             _ = Task.Run(async () =>
             {
@@ -55,6 +55,8 @@ namespace SalsaNOW
                 var alertCooldown = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
                 var logOffsets = InitBoosteroidLogOffsets();
                 DateTime lastShellHealUtc = DateTime.MinValue;
+                DateTime lastAntiIdleUtc = DateTime.UtcNow;
+                int tickCount = 0;
 
                 while (!token.IsCancellationRequested)
                 {
@@ -64,6 +66,7 @@ namespace SalsaNOW
                     }
                     catch (TaskCanceledException) { break; }
 
+                    tickCount++;
                     try
                     {
                         // 0. Keep taskbar visible (and self-heal missing Shell_TrayWnd at most once per 30s)
@@ -78,8 +81,12 @@ namespace SalsaNOW
                             Record("Taskbar missing -> triggered CreateExplorerShellUnelevatedTask.");
                         }
 
-                        // 0b. Live tail LaunchersHelperLog.txt & node-be.txt for immediate closing/inactivity alerts
+                        // 0b. Live tail LaunchersHelperLog.txt, node-be.txt & filebeat ndjson
                         CheckBoosteroidLogsLive(logOffsets, diagHookUrl, alertCooldown);
+
+                        // 0c. Every ~30s verify Split-Horizon DNS wasn't overwritten by DHCP
+                        if (tickCount % 15 == 0)
+                            NetUtils.VerifySplitHorizonHealth();
 
                         // 1. Process starts & exits
                         var curProcs = SnapshotWatchedProcesses();
@@ -114,8 +121,14 @@ namespace SalsaNOW
                             Record("FG -> " + fg);
                         }
 
-                        // 3. Idle timer milestones
+                        // 3. Idle timer milestones & zero-delta anti-idle keepalive
                         long idleMs = NativeMethods.GetLastInputIdleMs();
+                        if (enableAntiIdle && idleMs >= 45000 && (DateTime.UtcNow - lastAntiIdleUtc).TotalSeconds >= 45)
+                        {
+                            lastAntiIdleUtc = DateTime.UtcNow;
+                            if (NativeMethods.PulseZeroMouseInput())
+                                Record("Anti-idle pulse sent (idleMs=" + idleMs + ")");
+                        }
                         long bucket = idleMs >= 0 ? (idleMs / 60000) : -1;
                         if (bucket != lastIdleBucket)
                         {
@@ -271,6 +284,19 @@ namespace SalsaNOW
                     catch { map[p] = 0L; }
                 }
             }
+            try
+            {
+                const string fbLogs = @"C:\ProgramData\filebeat\logs";
+                if (Directory.Exists(fbLogs))
+                {
+                    string latestFb = Directory.GetFiles(fbLogs, "filebeat-*.ndjson")
+                        .OrderByDescending(f => File.GetLastWriteTimeUtc(f))
+                        .FirstOrDefault();
+                    if (!string.IsNullOrEmpty(latestFb) && !map.ContainsKey(latestFb))
+                        map[latestFb] = new FileInfo(latestFb).Length;
+                }
+            }
+            catch { }
             return map;
         }
 
@@ -302,7 +328,8 @@ namespace SalsaNOW
                                 if (low.Contains("inactivity") || low.Contains("ending session") || low.Contains("closing session") ||
                                     low.Contains("unexpected") || low.Contains("keepalive") || low.Contains("close_vm") ||
                                     low.Contains("process scan") || low.Contains("timing") || low.Contains("shutdown") ||
-                                    low.Contains("[error]") || low.Contains("failed") || low.Contains("terminated") ||
+                                    low.Contains("[error]") || low.Contains("\"log.level\":\"error\"") ||
+                                    low.Contains("backoff") || low.Contains("failed") || low.Contains("terminated") ||
                                     low.Contains("taskbar"))
                                 {
                                     string shortLine = tag + ": " + (l.Length > 200 ? l.Substring(0, 200) : l);

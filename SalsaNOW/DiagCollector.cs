@@ -118,6 +118,18 @@ namespace SalsaNOW
             }
         }
 
+        public static void PrewarmWebhookHost(string explicitWebhookUrl = null)
+        {
+            try
+            {
+                string webhookUrl = ResolveWebhookUrl(explicitWebhookUrl);
+                if (string.IsNullOrEmpty(webhookUrl)) return;
+                var uri = new Uri(webhookUrl);
+                NetUtils.PrewarmHostViaDoh(uri.Host);
+            }
+            catch { }
+        }
+
         public static void SendUrgentAlertSync(string message, string explicitWebhookUrl = null)
         {
             try

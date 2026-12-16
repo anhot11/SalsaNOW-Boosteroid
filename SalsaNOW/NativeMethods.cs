@@ -812,6 +812,116 @@ namespace SalsaNOW
 
         public delegate bool ConsoleCtrlDelegate(int ctrlType);
 
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool DeleteFileW(string lpFileName);
+
+        [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct INPUT
+        {
+            public uint type;
+            public InputUnion u;
+        }
+
+        [StructLayout(LayoutKind.Explicit)]
+        struct InputUnion
+        {
+            [FieldOffset(0)] public MOUSEINPUT mi;
+            [FieldOffset(0)] public KEYBDINPUT ki;
+            [FieldOffset(0)] public HARDWAREINPUT hi;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct MOUSEINPUT
+        {
+            public int dx;
+            public int dy;
+            public uint mouseData;
+            public uint dwFlags;
+            public uint time;
+            public IntPtr dwExtraInfo;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct KEYBDINPUT
+        {
+            public ushort wVk;
+            public ushort wScan;
+            public uint dwFlags;
+            public uint time;
+            public IntPtr dwExtraInfo;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct HARDWAREINPUT
+        {
+            public uint uMsg;
+            public ushort wParamL;
+            public ushort wParamH;
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+        public static bool PulseZeroMouseInput()
+        {
+            try
+            {
+                using (var cur = Process.GetCurrentProcess())
+                {
+                    if (cur.SessionId <= 0) return false;
+                }
+                var inputs = new INPUT[]
+                {
+                    new INPUT
+                    {
+                        type = 0, // INPUT_MOUSE
+                        u = new InputUnion
+                        {
+                            mi = new MOUSEINPUT { dx = 0, dy = 0, dwFlags = 0x0001 } // MOUSEEVENTF_MOVE
+                        }
+                    }
+                };
+                return SendInput(1, inputs, Marshal.SizeOf(typeof(INPUT))) > 0;
+            }
+            catch { return false; }
+        }
+
+        public static bool RemoveZoneIdentifier(string filePath)
+        {
+            if (string.IsNullOrWhiteSpace(filePath)) return false;
+            try { return DeleteFileW(filePath + ":Zone.Identifier"); }
+            catch { return false; }
+        }
+
+        public static int UnblockDirectory(string rootDir)
+        {
+            if (string.IsNullOrWhiteSpace(rootDir) || !Directory.Exists(rootDir)) return 0;
+            int count = 0;
+            try
+            {
+                foreach (string f in Directory.GetFiles(rootDir, "*.*", SearchOption.AllDirectories))
+                {
+                    if (RemoveZoneIdentifier(f)) count++;
+                }
+            }
+            catch { }
+            return count;
+        }
+
+        public static void BroadcastSettingChange(string area)
+        {
+            try
+            {
+                UIntPtr res;
+                SendMessageTimeout(new IntPtr(0xFFFF), 0x001A, UIntPtr.Zero, area, 0x0002, 500, out res);
+            }
+            catch { }
+        }
+
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool SetConsoleCtrlHandler(ConsoleCtrlDelegate handler, bool add);
     }

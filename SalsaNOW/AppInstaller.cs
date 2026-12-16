@@ -16,10 +16,11 @@ namespace SalsaNOW
     {
         private const string SevenZrUrl = "https://www.7-zip.org/a/7zr.exe";
         private static readonly SemaphoreSlim SevenZrLock = new SemaphoreSlim(1, 1);
+        private const long MinDownloadBytes = 100 * 1024;
         private static readonly string[] RemoteAppUrls = new string[0];
 
         // Parallel installation of user-defined apps from local/embedded (or optional remote) JSON sources
-        public static async Task AppsInstallAsync(string globalDirectory, string customAppsJsonPath, bool useRemoteApps = false)
+        public static async Task AppsInstallAsync(string globalDirectory, string customAppsJsonPath, bool useRemoteApps = false, bool openBrowser = false)
         {
             List<Apps> apps = new List<Apps>();
             string loadedFrom = null;
@@ -119,8 +120,10 @@ namespace SalsaNOW
                             SalsaLogger.Info("Downloading " + app.name + "...");
                             string tmp = appExePath + ".download";
                             await NetUtils.DownloadFileAsync(app.url, tmp, 120000);
+                            VerifyDownloadedSize(tmp, app.name);
                             if (File.Exists(appExePath)) File.Delete(appExePath);
                             File.Move(tmp, appExePath);
+                            NativeMethods.RemoveZoneIdentifier(appExePath);
                             SalsaLogger.Info("Downloaded " + app.name + ".");
                         }
                         else
@@ -147,6 +150,7 @@ namespace SalsaNOW
                             try
                             {
                                 await NetUtils.DownloadFileAsync(app.url, archPath, 180000);
+                                VerifyDownloadedSize(archPath, app.name);
                                 if (isZip)
                                 {
                                     ZipFile.ExtractToDirectory(archPath, appDir);
@@ -166,6 +170,7 @@ namespace SalsaNOW
                             }
                             if (!File.Exists(appZipExe))
                                 throw new FileNotFoundException("Expected executable not found after extract: " + appZipExe);
+                            NativeMethods.UnblockDirectory(appDir);
                             SalsaLogger.Info("Installed " + app.name + ".");
                         }
                         else
@@ -175,15 +180,26 @@ namespace SalsaNOW
 
                         string binDir = Path.GetDirectoryName(appZipExe);
                         CreateShortcut(app.name, desktopPath, appZipExe, binDir);
-                        if (string.Equals(app.name, "Waterfox", StringComparison.OrdinalIgnoreCase))
+                        bool isWaterfox = string.Equals(app.name, "Waterfox", StringComparison.OrdinalIgnoreCase);
+                        if (isWaterfox)
                             ConfigureWaterfoxDoh(binDir);
-                        if (app.run == "true") Process.Start(appZipExe);
+                        if (app.run == "true" || (openBrowser && isWaterfox))
+                            Process.Start(new ProcessStartInfo(appZipExe) { WorkingDirectory = binDir, UseShellExecute = true });
                     }
                 }
                 catch (Exception ex) { SalsaLogger.Error(app.name + " install failed: " + NetUtils.DescribeError(ex)); }
             })).ToList();
 
             await Task.WhenAll(tasks);
+        }
+
+        internal static void VerifyDownloadedSize(string filePath, string label)
+        {
+            if (!File.Exists(filePath))
+                throw new FileNotFoundException("Downloaded file missing for " + label);
+            long len = new FileInfo(filePath).Length;
+            if (len < MinDownloadBytes)
+                throw new InvalidDataException("Downloaded payload too small (" + len + " bytes) for " + label + " - likely HTML error page.");
         }
 
         private static async Task<string> EnsureSevenZrAsync(string globalDirectory)
@@ -266,7 +282,7 @@ namespace SalsaNOW
         // Enables direct Cloudflare DoH inside Waterfox via enterprise policy.
         // Waterfox enables Oblivious HTTP (network.trr.use_ohttp=true -> dooh.waterfox.net) by default,
         // which fails when Boosteroid's DNS sinkhole blocks *.waterfox.net / dooh.cloudflare-dns.com.
-        private static void ConfigureWaterfoxDoh(string waterfoxDir)
+        internal static void ConfigureWaterfoxDoh(string waterfoxDir)
         {
             try
             {
@@ -294,15 +310,26 @@ namespace SalsaNOW
                     "    },\n" +
                     "    \"DontCheckDefaultBrowser\": true,\n" +
                     "    \"DisableTelemetry\": true,\n" +
+                    "    \"DisableFirefoxStudies\": true,\n" +
+                    "    \"DisablePocket\": true,\n" +
+                    "    \"NoDefaultBookmarks\": true,\n" +
                     "    \"OverrideFirstRunPage\": \"\",\n" +
                     "    \"OverridePostUpdatePage\": \"\",\n" +
+                    "    \"Bookmarks\": [\n" +
+                    "      { \"Title\": \"YouTube\", \"URL\": \"https://www.youtube.com\", \"Placement\": \"toolbar\" },\n" +
+                    "      { \"Title\": \"YT Music\", \"URL\": \"https://music.youtube.com\", \"Placement\": \"toolbar\" },\n" +
+                    "      { \"Title\": \"GitHub\", \"URL\": \"https://github.com\", \"Placement\": \"toolbar\" },\n" +
+                    "      { \"Title\": \"Sendit\", \"URL\": \"https://sendit.sh\", \"Placement\": \"toolbar\" }\n" +
+                    "    ],\n" +
                     "    \"Preferences\": {\n" +
                     "      \"network.trr.use_ohttp\": { \"Value\": false, \"Status\": \"default\" },\n" +
                     "      \"network.trr.ohttp.relay_uri\": { \"Value\": \"\", \"Status\": \"default\" },\n" +
                     "      \"network.trr.ohttp.config_uri\": { \"Value\": \"\", \"Status\": \"default\" },\n" +
                     "      \"network.trr.ohttp.uri\": { \"Value\": \"\", \"Status\": \"default\" },\n" +
                     "      \"network.trr.confirmationNS\": { \"Value\": \"skip\", \"Status\": \"default\" },\n" +
-                    "      \"network.trr.request_timeout_mode_trronly_ms\": { \"Value\": 5000, \"Status\": \"default\" }\n" +
+                    "      \"network.trr.request_timeout_mode_trronly_ms\": { \"Value\": 5000, \"Status\": \"default\" },\n" +
+                    "      \"media.hardwaremediakeys.enabled\": { \"Value\": true, \"Status\": \"default\" },\n" +
+                    "      \"dom.webaudio.enabled\": { \"Value\": true, \"Status\": \"default\" }\n" +
                     "    }\n" +
                     "  }\n" +
                     "}\n";

@@ -37,6 +37,7 @@ namespace SalsaNOW
 
         public static bool IsLocalDnsProxyRunning => _localDnsProxyRunning;
         internal static string[] OriginalDnsServers => _originalDnsServers;
+        private static bool _proxyWanted = false;
 
         private static bool _tlsConfigured = false;
 
@@ -225,6 +226,7 @@ namespace SalsaNOW
                 // names route back to Boosteroid's DHCP DNS so vm.auto / log.auto stay reachable.
                 if (allowLocalProxy && StartLocalDohDnsProxy())
                 {
+                    _proxyWanted = true;
                     if (SetActiveAdaptersDns("127.0.0.1", null) > 0)
                     {
                         RunQuiet("ipconfig.exe", "/flushdns");
@@ -418,13 +420,60 @@ namespace SalsaNOW
                 {
                     if (!string.IsNullOrEmpty(secondaryDns))
                         RunQuiet("netsh.exe", "interface ipv4 add dns name=\"" + quoted + "\" address=" + secondaryDns + " index=2 validate=no");
-                    if (ipProps.DnsAddresses.Any(x => x.AddressFamily == AddressFamily.InterNetworkV6))
-                        RunQuiet("netsh.exe", "interface ipv6 delete dnsservers name=\"" + quoted + "\" all");
+                    // Always clear IPv6 DNS servers so OS never bypasses IPv4 Split-Horizon proxy via v6 link-local DNS
+                    RunQuiet("netsh.exe", "interface ipv6 delete dnsservers name=\"" + quoted + "\" all");
                     SalsaLogger.Info("Set DNS " + primaryDns + (secondaryDns != null ? " / " + secondaryDns : "") + " on adapter: " + name);
                     updated++;
                 }
             }
             return updated;
+        }
+
+        public static bool VerifySplitHorizonHealth()
+        {
+            if (!_proxyWanted || !_localDnsProxyRunning) return true;
+            try
+            {
+                bool needsReapply = false;
+                foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (nic.OperationalStatus != OperationalStatus.Up) continue;
+                    if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                        nic.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
+                    if (!nic.Supports(NetworkInterfaceComponent.IPv4)) continue;
+                    var ipProps = nic.GetIPProperties();
+                    if (!ipProps.UnicastAddresses.Any(x => x.Address.AddressFamily == AddressFamily.InterNetwork)) continue;
+
+                    var v4Dns = ipProps.DnsAddresses.Where(a => a.AddressFamily == AddressFamily.InterNetwork).ToArray();
+                    if (v4Dns.Length == 0 || !v4Dns[0].Equals(IPAddress.Loopback) ||
+                        v4Dns.Any(a => IsBlackholeIp(a) && !a.Equals(IPAddress.Loopback)))
+                    {
+                        needsReapply = true;
+                        break;
+                    }
+                }
+
+                if (needsReapply)
+                {
+                    CaptureOriginalDnsServers();
+                    PinBoosteroidInternalHosts();
+                    if (SetActiveAdaptersDns("127.0.0.1", null) > 0)
+                    {
+                        RunQuiet("ipconfig.exe", "/flushdns");
+                        SalsaLogger.Warn("DHCP overwrote adapter DNS; restored 127.0.0.1 Split-Horizon proxy.");
+                    }
+                    return false;
+                }
+                return true;
+            }
+            catch { return true; }
+        }
+
+        public static void PrewarmHostViaDoh(string host)
+        {
+            if (string.IsNullOrWhiteSpace(host)) return;
+            try { ResolveViaDoh(host); }
+            catch { }
         }
 
         internal static bool CanReachUdpDns(string dnsServerIp, int timeoutMs)

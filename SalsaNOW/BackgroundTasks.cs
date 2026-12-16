@@ -26,12 +26,20 @@ namespace SalsaNOW
             bool setWallpaper,
             bool runCleanup = true,
             bool closeHandles = true,
-            bool resetExplorer = true)
+            bool resetExplorer = true,
+            bool darkTheme = true,
+            string globalDirectory = null)
         {
+            if (!string.IsNullOrEmpty(globalDirectory))
+            {
+                CleanStaleRuntimeArtifacts(globalDirectory);
+                EnsureUserPathIncludesTools(globalDirectory);
+            }
+            DisablePowerTimeouts();
             if (runCleanup)
                 await Task.Run(() => DisableSecurityAndCleanup(token, suspendVmAgents, closeHandles), token);
             if (token.IsCancellationRequested) return;
-            await ResetPoliciesAndExplorerAsync(token, setWallpaper, resetExplorer);
+            await ResetPoliciesAndExplorerAsync(token, setWallpaper, resetExplorer, darkTheme);
         }
 
         static void DisableSecurityAndCleanup(CancellationToken token, bool suspendVmAgents, bool closeHandles)
@@ -233,7 +241,7 @@ namespace SalsaNOW
                 {
                     if (hklmExp != null)
                     {
-                        foreach (string valName in new[] { "NoDesktop", "NoRun", "DisallowRun", "NoDrives", "NoControlPanel", "NoClose" })
+                        foreach (string valName in new[] { "NoDesktop", "NoRun", "DisallowRun", "NoDrives", "NoControlPanel", "NoClose", "NoFolderOptions", "HideClock" })
                         {
                             try { hklmExp.DeleteValue(valName, false); } catch { }
                         }
@@ -241,7 +249,21 @@ namespace SalsaNOW
                 }
             }
             catch { }
-            SalsaLogger.Info("Cleared HKCU/HKLM Explorer policy restrictions.");
+            try
+            {
+                using (var hklmSys = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", true))
+                {
+                    if (hklmSys != null)
+                    {
+                        foreach (string valName in new[] { "DisableTaskMgr", "DisableRegistryTools", "DisableCMD" })
+                        {
+                            try { hklmSys.DeleteValue(valName, false); } catch { }
+                        }
+                    }
+                }
+            }
+            catch { }
+            SalsaLogger.Info("Cleared HKCU/HKLM Explorer & System policy restrictions.");
         }
 
         public static async Task CloseHandlesLaunchersHelper(CancellationToken token)
@@ -446,7 +468,7 @@ namespace SalsaNOW
             }
         }
 
-        public static async Task ResetPoliciesAndExplorerAsync(CancellationToken token, bool setWallpaper, bool resetExplorer = true)
+        public static async Task ResetPoliciesAndExplorerAsync(CancellationToken token, bool setWallpaper, bool resetExplorer = true, bool darkTheme = true)
         {
             await Task.Run(() =>
             {
@@ -504,14 +526,49 @@ namespace SalsaNOW
                             {
                                 adv.SetValue("TaskbarAutoHide", 0, RegistryValueKind.DWord);
                                 adv.SetValue("TaskbarAutoHideInTabletMode", 0, RegistryValueKind.DWord);
+                                adv.SetValue("HideFileExt", 0, RegistryValueKind.DWord);
+                                adv.SetValue("Hidden", 1, RegistryValueKind.DWord);
+                                adv.SetValue("LaunchTo", 1, RegistryValueKind.DWord);
+                                adv.SetValue("TaskbarDa", 0, RegistryValueKind.DWord);
+                                adv.SetValue("TaskbarMn", 0, RegistryValueKind.DWord);
                             }
                         }
+
+                        if (darkTheme)
+                        {
+                            using (var pers = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", true))
+                            {
+                                if (pers != null)
+                                {
+                                    pers.SetValue("AppsUseLightTheme", 0, RegistryValueKind.DWord);
+                                    pers.SetValue("SystemUsesLightTheme", 0, RegistryValueKind.DWord);
+                                    pers.SetValue("EnableTransparency", 1, RegistryValueKind.DWord);
+                                }
+                            }
+                        }
+
+                        try
+                        {
+                            using (var dsh = Registry.CurrentUser.CreateSubKey(@"Software\Policies\Microsoft\Dsh", true))
+                            {
+                                if (dsh != null) dsh.SetValue("AllowWidgets", 0, RegistryValueKind.DWord);
+                            }
+                            using (var feeds = Registry.CurrentUser.CreateSubKey(@"Software\Policies\Microsoft\Windows\Windows Feeds", true))
+                            {
+                                if (feeds != null) feeds.SetValue("EnableFeeds", 0, RegistryValueKind.DWord);
+                            }
+                        }
+                        catch { }
 
                         string patchLog = "";
                         patchLog += TryPatchStuckRectsSettings(@"Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects3");
                         TryPatchStuckRectsSettings(@"Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects2");
 
-                        SalsaLogger.Info("Taskbar: Advanced DWORDs" + (string.IsNullOrEmpty(patchLog) ? "" : " + StuckRects3 Settings[8]=" + patchLog));
+                        NativeMethods.BroadcastSettingChange("ImmersiveColorSet");
+                        NativeMethods.BroadcastSettingChange("TraySettings");
+
+                        SalsaLogger.Info("Taskbar & Explorer UX applied (Dark=" + darkTheme + ", Widgets=off)" +
+                            (string.IsNullOrEmpty(patchLog) ? "" : " + StuckRects3=" + patchLog));
                     }
                     catch (Exception ex)
                     {
@@ -708,6 +765,80 @@ namespace SalsaNOW
                 }
             }
             catch { }
+        }
+
+        public static void DisablePowerTimeouts()
+        {
+            try
+            {
+                string pcfg = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32", "powercfg.exe");
+                if (!File.Exists(pcfg)) pcfg = "powercfg.exe";
+                Process.Start(new ProcessStartInfo(pcfg, "/change monitor-timeout-ac 0") { UseShellExecute = false, CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden })?.Dispose();
+                Process.Start(new ProcessStartInfo(pcfg, "/change standby-timeout-ac 0") { UseShellExecute = false, CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden })?.Dispose();
+            }
+            catch { }
+        }
+
+        public static bool EnsureUserPathIncludesTools(string globalDirectory)
+        {
+            if (string.IsNullOrWhiteSpace(globalDirectory)) return false;
+            try
+            {
+                using (var envKey = Registry.CurrentUser.CreateSubKey("Environment", true))
+                {
+                    if (envKey == null) return false;
+                    string cur = Convert.ToString(envKey.GetValue("Path", "", RegistryValueOptions.DoNotExpandEnvironmentNames)) ?? "";
+                    var parts = cur.Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries)
+                        .Select(s => s.Trim())
+                        .Where(s => s.Length > 0)
+                        .ToList();
+                    bool changed = false;
+                    foreach (string dir in new[] { globalDirectory, Path.Combine(globalDirectory, "7-Zip") })
+                    {
+                        if (!parts.Any(p => string.Equals(p.TrimEnd('\\'), dir.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)))
+                        {
+                            parts.Add(dir);
+                            changed = true;
+                        }
+                    }
+                    if (changed)
+                    {
+                        envKey.SetValue("Path", string.Join(";", parts), RegistryValueKind.ExpandString);
+                        NativeMethods.BroadcastSettingChange("Environment");
+                        SalsaLogger.Info("Added RuntimeData tools to HKCU PATH.");
+                    }
+                    return changed;
+                }
+            }
+            catch { return false; }
+        }
+
+        public static int CleanStaleRuntimeArtifacts(string globalDirectory)
+        {
+            if (string.IsNullOrWhiteSpace(globalDirectory) || !Directory.Exists(globalDirectory)) return 0;
+            int removed = 0;
+            try
+            {
+                DateTime cutoff = DateTime.UtcNow.AddDays(-7);
+                foreach (string f in Directory.GetFiles(globalDirectory))
+                {
+                    string name = Path.GetFileName(f) ?? "";
+                    bool staleArchive = name.EndsWith(".download", StringComparison.OrdinalIgnoreCase) ||
+                                        name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) ||
+                                        name.EndsWith(".7z", StringComparison.OrdinalIgnoreCase) ||
+                                        string.Equals(name, "Waterfox.exe", StringComparison.OrdinalIgnoreCase) ||
+                                        string.Equals(name, "7-Zip.exe", StringComparison.OrdinalIgnoreCase);
+                    bool oldDiag = name.StartsWith("vm_diag_", StringComparison.OrdinalIgnoreCase) &&
+                                   File.GetLastWriteTimeUtc(f) < cutoff;
+                    if (staleArchive || oldDiag)
+                    {
+                        try { File.Delete(f); removed++; } catch { }
+                    }
+                }
+            }
+            catch { }
+            if (removed > 0) SalsaLogger.Info("Cleaned " + removed + " stale temp/diag file(s) from RuntimeData.");
+            return removed;
         }
 
         static string TryPatchStuckRectsSettings(string explorerSubKey)
