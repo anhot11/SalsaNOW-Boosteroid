@@ -22,28 +22,38 @@ namespace SalsaNOW
         private static readonly HashSet<string> WatchedProcesses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "main", "DXGCap", "LaunchersHelper", "filebeat", "guest-agent", "tvnserver",
-            "steam", "steamservice", "steamwebhelper", "Brawlhalla", "WerFault", "wermgr",
+            "steam", "steamservice", "steamwebhelper", "Brawlhalla", "Daymare_MASTER", "WerFault", "wermgr",
             "waterfox", "explorer", "msedge", "cmd", "powershell", "conhost", "taskmgr",
+            "audiorepeater", "audiorepeater1",
             "SystemInformer", "Explorer++", "7zFM", "notepad++", "fdm", "GameBar"
         };
 
         private static readonly HashSet<string> CriticalAlerts = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            "main", "DXGCap", "LaunchersHelper", "steam", "Brawlhalla", "guest-agent", "tvnserver", "WerFault"
+            "main", "DXGCap", "LaunchersHelper", "steam", "Brawlhalla", "Daymare_MASTER", "guest-agent", "tvnserver", "WerFault"
         };
 
-        public static void Start(string globalDirectory, string diagHookUrl, CancellationToken token, bool enableAntiIdle = true)
+        public static void Start(string globalDirectory, string diagHookUrl, CancellationToken token, bool enableAntiIdle = true, string selfExePath = null)
         {
             if (Interlocked.Exchange(ref _started, 1) != 0) return;
 
             try
             {
+                if (!string.IsNullOrEmpty(selfExePath))
+                {
+                    string selfName = Path.GetFileNameWithoutExtension(selfExePath);
+                    if (!string.IsNullOrEmpty(selfName))
+                    {
+                        WatchedProcesses.Add(selfName);
+                        CriticalAlerts.Add(selfName);
+                    }
+                }
                 if (!string.IsNullOrEmpty(globalDirectory))
                     _diskLogPath = Path.Combine(globalDirectory, "timeline_watch.log");
             }
             catch { }
 
-            Record("TimelineMonitor started (2s interval, antiIdle=" + enableAntiIdle + ").");
+            Record("TimelineMonitor started (250ms log/tray watch, 2s proc/fg, antiIdle=" + enableAntiIdle + ").");
 
             _ = Task.Run(async () =>
             {
@@ -62,17 +72,24 @@ namespace SalsaNOW
                 {
                     try
                     {
-                        await Task.Delay(2000, token).ConfigureAwait(false);
+                        await Task.Delay(250, token).ConfigureAwait(false);
                     }
                     catch (TaskCanceledException) { break; }
 
                     tickCount++;
                     try
                     {
-                        // 0. Keep taskbar visible (and self-heal missing Shell_TrayWnd at most once per 30s)
+                        // Fast 250ms guard + live Boosteroid log tail (beats abrupt VM poweroff)
+                        NativeMethods.EnsureTaskbarVisibleFast();
+                        CheckBoosteroidLogsLive(logOffsets, diagHookUrl, alertCooldown);
+
+                        if (tickCount % 8 != 0) continue;
+
+                        // Every ~2s: structural taskbar check + missing Shell_TrayWnd self-heal (at most once per 30s)
                         if (NativeMethods.EnsureTaskbarVisible(out string tbAction))
                         {
-                            if (!string.IsNullOrEmpty(tbAction)) Record("Taskbar restored: " + tbAction);
+                            if (!string.IsNullOrEmpty(tbAction) && !tbAction.Equals("ShowWindow(Shell_TrayWnd)", StringComparison.Ordinal))
+                                Record("Taskbar restored: " + tbAction);
                         }
                         else if (tbAction == "missing" && (DateTime.UtcNow - lastShellHealUtc).TotalSeconds >= 30)
                         {
@@ -81,12 +98,13 @@ namespace SalsaNOW
                             Record("Taskbar missing -> triggered CreateExplorerShellUnelevatedTask.");
                         }
 
-                        // 0b. Live tail LaunchersHelperLog.txt, node-be.txt & filebeat ndjson
-                        CheckBoosteroidLogsLive(logOffsets, diagHookUrl, alertCooldown);
-
-                        // 0c. Every ~30s verify Split-Horizon DNS wasn't overwritten by DHCP
-                        if (tickCount % 15 == 0)
+                        // Every ~30s verify Split-Horizon DNS and report instant taskbar keep count
+                        if (tickCount % 120 == 0)
+                        {
                             NetUtils.VerifySplitHorizonHealth();
+                            int kept = NativeMethods.ConsumeTaskbarRestoreCount();
+                            if (kept > 0) Record("Taskbar instant-restored x" + kept + " in last 30s.");
+                        }
 
                         // 1. Process starts & exits
                         var curProcs = SnapshotWatchedProcesses();
@@ -97,7 +115,7 @@ namespace SalsaNOW
                                 string msg = "+PROC " + kv.Value;
                                 Record(msg);
                                 if (IsCriticalName(kv.Value, "WerFault"))
-                                    TriggerUrgentAlert(msg, diagHookUrl, alertCooldown, "werfault");
+                                    TriggerUrgentAlert(msg, diagHookUrl, alertCooldown, "werfault", sync: true);
                             }
                         }
                         foreach (var kv in prevProcs)
@@ -108,7 +126,7 @@ namespace SalsaNOW
                                 Record(msg);
                                 string procName = kv.Value.Split(' ')[0];
                                 if (CriticalAlerts.Contains(procName))
-                                    TriggerUrgentAlert(msg, diagHookUrl, alertCooldown, "exit:" + procName);
+                                    TriggerUrgentAlert(msg, diagHookUrl, alertCooldown, "exit:" + procName, sync: true);
                             }
                         }
                         prevProcs = curProcs;
@@ -276,7 +294,7 @@ namespace SalsaNOW
             string userProf = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             foreach (string dir in new[] { Path.Combine(userProf, @"boosteroid-experience\logs"), @"C:\Users\user\boosteroid-experience\logs" }.Distinct(StringComparer.OrdinalIgnoreCase))
             {
-                foreach (string name in new[] { "LaunchersHelperLog.txt", "node-be.txt" })
+                foreach (string name in new[] { "LaunchersHelperLog.txt", "node-be.txt", "ScreenCaptureLog.txt", "VDDLog.txt" })
                 {
                     string p = Path.Combine(dir, name);
                     if (map.ContainsKey(p)) continue;
@@ -325,16 +343,29 @@ namespace SalsaNOW
                                 string l = raw.Trim();
                                 if (l.Length == 0) continue;
                                 string low = l.ToLowerInvariant();
+                                // Skip noisy routine capture telemetry unless error/warning/disconnect
+                                if ((tag == "ScreenCaptureLog" && (low.Contains("frame:") || low.Contains("command [tcp]") || low.Contains("\"vram_usage\""))) ||
+                                    (tag == "VDDLog" && low.Contains("[info]") && !low.Contains("unasign")) ||
+                                    (tag == "LaunchersHelperLog" && (low.Contains("i see active:") || low.Contains("i see window:"))))
+                                    continue;
+
                                 if (low.Contains("inactivity") || low.Contains("ending session") || low.Contains("closing session") ||
+                                    low.Contains("/quit") || low.Contains("keepalive_vm") || low.Contains("tested_vm") ||
                                     low.Contains("unexpected") || low.Contains("keepalive") || low.Contains("close_vm") ||
                                     low.Contains("process scan") || low.Contains("timing") || low.Contains("shutdown") ||
                                     low.Contains("[error]") || low.Contains("\"log.level\":\"error\"") ||
-                                    low.Contains("backoff") || low.Contains("failed") || low.Contains("terminated") ||
-                                    low.Contains("taskbar"))
+                                    low.Contains("[warning]") || low.Contains("killing") || low.Contains("terminat") ||
+                                    low.Contains("seeyou") || low.Contains("freez") || low.Contains("exited") ||
+                                    low.Contains("removed") || low.Contains("lost") || low.Contains("crash") ||
+                                    low.Contains("exception") || low.Contains("backoff") || low.Contains("failed"))
                                 {
                                     string shortLine = tag + ": " + (l.Length > 200 ? l.Substring(0, 200) : l);
                                     Record(shortLine);
-                                    TriggerUrgentAlert(shortLine, diagHookUrl, cooldown, "blog:" + tag + ":" + (low.Contains("inactiv") ? "idle" : low.Contains("ending") || low.Contains("closing") ? "end" : "warn"));
+                                    bool urgentSync = low.Contains("killing") || low.Contains("terminat") || low.Contains("seeyou") ||
+                                        low.Contains("freez") || low.Contains("ending session") || low.Contains("closing session") ||
+                                        low.Contains("inactiv") || low.Contains("removed") || low.Contains("exited");
+                                    TriggerUrgentAlert(shortLine, diagHookUrl, cooldown,
+                                        "blog:" + tag + ":" + (low.Contains("inactiv") ? "idle" : urgentSync ? "end" : "warn"), urgentSync);
                                 }
                             }
                         }
@@ -344,7 +375,7 @@ namespace SalsaNOW
             }
         }
 
-        static void TriggerUrgentAlert(string msg, string diagHookUrl, Dictionary<string, DateTime> cooldown, string key)
+        static void TriggerUrgentAlert(string msg, string diagHookUrl, Dictionary<string, DateTime> cooldown, string key, bool sync = false)
         {
             try
             {
@@ -352,7 +383,10 @@ namespace SalsaNOW
                 DateTime until;
                 if (cooldown.TryGetValue(key, out until) && now < until) return;
                 cooldown[key] = now.AddSeconds(20);
-                _ = Task.Run(() => DiagCollector.SendUrgentAlertSync("[watch] " + msg, diagHookUrl));
+                if (sync)
+                    DiagCollector.SendUrgentAlertSync("[watch] " + msg, diagHookUrl);
+                else
+                    _ = Task.Run(() => DiagCollector.SendUrgentAlertSync("[watch] " + msg, diagHookUrl));
             }
             catch { }
         }

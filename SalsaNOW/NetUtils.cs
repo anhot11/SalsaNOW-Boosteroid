@@ -315,11 +315,30 @@ namespace SalsaNOW
             }
         }
 
+        internal static string ResolveInternalHostIp(string host)
+        {
+            try
+            {
+                if (_originalDnsServers == null || _originalDnsServers.Length == 0)
+                    CaptureOriginalDnsServers();
+                IPAddress ip = ResolveHostViaSystemOrUdp(host);
+                if (ip != null && !IPAddress.IsLoopback(ip) && !IsBlackholeIp(ip))
+                    return ip.ToString();
+            }
+            catch { }
+            return null;
+        }
+
         private static void PinBoosteroidInternalHosts()
         {
             var resolved = new List<KeyValuePair<string, string>>();
             foreach (string host in BoosteroidInternalHosts)
             {
+                if (host.Equals("vm.auto", StringComparison.OrdinalIgnoreCase) && SessionLock.IsProxyActive)
+                {
+                    resolved.Add(new KeyValuePair<string, string>(host, "127.0.0.1"));
+                    continue;
+                }
                 try
                 {
                     IPAddress ip = ResolveHostViaSystemOrUdp(host);
@@ -544,14 +563,18 @@ namespace SalsaNOW
                             if (query == null || query.Length < 12) continue;
                             _ = Task.Run(async () =>
                             {
-                                byte[] reply = await ForwardDnsWireAsync(query).ConfigureAwait(false);
-                                if (reply != null && reply.Length >= 12)
+                                try
                                 {
-                                    lock (UdpSendLock)
+                                    byte[] reply = await ForwardDnsWireAsync(query).ConfigureAwait(false);
+                                    if (reply != null && reply.Length >= 12)
                                     {
-                                        try { udp.Send(reply, reply.Length, remote); } catch { }
+                                        lock (UdpSendLock)
+                                        {
+                                            try { udp.Send(reply, reply.Length, remote); } catch { }
+                                        }
                                     }
                                 }
+                                catch { }
                             });
                         }
                         catch (ObjectDisposedException) { break; }
@@ -570,21 +593,25 @@ namespace SalsaNOW
                                 TcpClient client = await tcp.AcceptTcpClientAsync().ConfigureAwait(false);
                                 _ = Task.Run(async () =>
                                 {
-                                    using (client)
-                                    using (NetworkStream ns = client.GetStream())
+                                    try
                                     {
-                                        byte[] lenBuf = new byte[2];
-                                        if (await ReadExactAsync(ns, lenBuf, 2).ConfigureAwait(false) != 2) return;
-                                        int qlen = (lenBuf[0] << 8) | lenBuf[1];
-                                        if (qlen < 12 || qlen > 4096) return;
-                                        byte[] query = new byte[qlen];
-                                        if (await ReadExactAsync(ns, query, qlen).ConfigureAwait(false) != qlen) return;
-                                        byte[] reply = await ForwardDnsWireAsync(query).ConfigureAwait(false);
-                                        if (reply == null || reply.Length < 12) return;
-                                        byte[] outLen = new byte[] { (byte)(reply.Length >> 8), (byte)(reply.Length & 0xFF) };
-                                        await ns.WriteAsync(outLen, 0, 2).ConfigureAwait(false);
-                                        await ns.WriteAsync(reply, 0, reply.Length).ConfigureAwait(false);
+                                        using (client)
+                                        using (NetworkStream ns = client.GetStream())
+                                        {
+                                            byte[] lenBuf = new byte[2];
+                                            if (await ReadExactAsync(ns, lenBuf, 2).ConfigureAwait(false) != 2) return;
+                                            int qlen = (lenBuf[0] << 8) | lenBuf[1];
+                                            if (qlen < 12 || qlen > 4096) return;
+                                            byte[] query = new byte[qlen];
+                                            if (await ReadExactAsync(ns, query, qlen).ConfigureAwait(false) != qlen) return;
+                                            byte[] reply = await ForwardDnsWireAsync(query).ConfigureAwait(false);
+                                            if (reply == null || reply.Length < 12) return;
+                                            byte[] outLen = new byte[] { (byte)(reply.Length >> 8), (byte)(reply.Length & 0xFF) };
+                                            await ns.WriteAsync(outLen, 0, 2).ConfigureAwait(false);
+                                            await ns.WriteAsync(reply, 0, reply.Length).ConfigureAwait(false);
+                                        }
                                     }
+                                    catch { }
                                 });
                             }
                             catch (ObjectDisposedException) { break; }
@@ -947,10 +974,10 @@ namespace SalsaNOW
             }
         }
 
-        public static async Task DownloadFileAsync(string url, string destinationPath, int timeoutMs = 60000)
+        public static async Task DownloadFileAsync(string url, string destinationPath, int timeoutMs = 60000, int maxAttempts = 3)
         {
             Exception last = null;
-            for (int attempt = 1; attempt <= 3; attempt++)
+            for (int attempt = 1; attempt <= maxAttempts; attempt++)
             {
                 try
                 {
@@ -960,7 +987,7 @@ namespace SalsaNOW
                     }
                     return;
                 }
-                catch (Exception ex) when (attempt < 3)
+                catch (Exception ex) when (attempt < maxAttempts)
                 {
                     last = ex;
                     await Task.Delay(700 * attempt).ConfigureAwait(false);
@@ -977,6 +1004,50 @@ namespace SalsaNOW
         public static Task<string> UploadPostAsync(string url, string body, int timeoutMs = 10000)
         {
             return UploadTextAsync(url, "POST", body, timeoutMs);
+        }
+
+        public static async Task<string> UploadFilePutAsync(string url, byte[] data, string contentType, int timeoutMs = 60000)
+        {
+            Uri uri = new Uri(url);
+            string connectUrl = url;
+            string hostHeader = null;
+
+            if (IsDnsFiltered(uri.Host))
+            {
+                string resolvedIp = ResolveViaDoh(uri.Host);
+                if (!string.IsNullOrEmpty(resolvedIp))
+                {
+                    var ub = new UriBuilder(uri);
+                    ub.Host = resolvedIp;
+                    connectUrl = ub.Uri.AbsoluteUri;
+                    hostHeader = uri.IsDefaultPort ? uri.Host : uri.Authority;
+                }
+            }
+
+            var req = (HttpWebRequest)WebRequest.Create(connectUrl);
+            req.Method = "PUT";
+            req.UserAgent = "curl/8.5.0";
+            req.ContentType = string.IsNullOrEmpty(contentType) ? "application/octet-stream" : contentType;
+            req.ContentLength = data.Length;
+            req.Timeout = timeoutMs;
+            req.ReadWriteTimeout = timeoutMs;
+            if (!string.IsNullOrEmpty(hostHeader))
+                req.Host = hostHeader;
+
+            using (var cts = new CancellationTokenSource(timeoutMs))
+            using (cts.Token.Register(() => { try { req.Abort(); } catch { } }))
+            {
+                using (var rs = await req.GetRequestStreamAsync().ConfigureAwait(false))
+                {
+                    await rs.WriteAsync(data, 0, data.Length, cts.Token).ConfigureAwait(false);
+                }
+
+                using (var resp = (HttpWebResponse)(await req.GetResponseAsync().ConfigureAwait(false)))
+                using (var sr = new StreamReader(resp.GetResponseStream()))
+                {
+                    return await sr.ReadToEndAsync().ConfigureAwait(false);
+                }
+            }
         }
 
         public static async Task<string> UploadTextAsync(string url, string method, string body, int timeoutMs = 12000)

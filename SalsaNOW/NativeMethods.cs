@@ -681,6 +681,112 @@ namespace SalsaNOW
         [DllImport("user32.dll", SetLastError = true)]
         static extern bool SystemParametersInfo(uint uiAction, uint uiParam, ref RECT pvParam, uint fWinIni);
 
+        const uint EVENT_OBJECT_HIDE = 0x8003;
+        const uint WINEVENT_OUTOFCONTEXT = 0x0000;
+        const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
+        delegate void WinEventDelegate(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime);
+
+        [DllImport("user32.dll")]
+        static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax, IntPtr hmodWinEventProc, WinEventDelegate lpfnWinEventProc, uint idProcess, uint idThread, uint dwFlags);
+
+        [DllImport("user32.dll")]
+        static extern bool UnhookWinEvent(IntPtr hWinEventHook);
+
+        static WinEventDelegate _trayHideDelegate;
+        static IntPtr _trayHideHook = IntPtr.Zero;
+        static int _restoringTray = 0;
+        static int _instantRestoreCount = 0;
+
+        public static void StartTaskbarHideHook()
+        {
+            if (_trayHideHook != IntPtr.Zero) return;
+            try
+            {
+                _trayHideDelegate = OnWinEventObjectHide;
+                _trayHideHook = SetWinEventHook(EVENT_OBJECT_HIDE, EVENT_OBJECT_HIDE, IntPtr.Zero, _trayHideDelegate, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+            }
+            catch { }
+        }
+
+        public static void StopTaskbarHideHook()
+        {
+            try
+            {
+                if (_trayHideHook != IntPtr.Zero)
+                {
+                    UnhookWinEvent(_trayHideHook);
+                    _trayHideHook = IntPtr.Zero;
+                }
+            }
+            catch { }
+        }
+
+        public static int ConsumeTaskbarRestoreCount()
+        {
+            return System.Threading.Interlocked.Exchange(ref _instantRestoreCount, 0);
+        }
+
+        static void OnWinEventObjectHide(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime)
+        {
+            if (eventType != EVENT_OBJECT_HIDE || idObject != 0 || idChild != 0 || hwnd == IntPtr.Zero) return;
+            try
+            {
+                var cls = new StringBuilder(64);
+                if (GetClassName(hwnd, cls, cls.Capacity) <= 0) return;
+                string c = cls.ToString();
+                if (c == "Shell_TrayWnd" || c == "Shell_SecondaryTrayWnd")
+                {
+                    EnsureTaskbarVisibleFast();
+                }
+            }
+            catch { }
+        }
+
+        public static bool EnsureTaskbarVisibleFast()
+        {
+            if (System.Threading.Interlocked.CompareExchange(ref _restoringTray, 1, 0) != 0) return false;
+            try
+            {
+                bool changed = false;
+                IntPtr tray = FindWindow("Shell_TrayWnd", null);
+                if (tray != IntPtr.Zero && !IsWindowVisible(tray))
+                {
+                    ShowWindow(tray, SW_SHOW);
+                    SetWindowPos(tray, IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                    changed = true;
+                }
+                IntPtr sec = FindWindow("Shell_SecondaryTrayWnd", null);
+                if (sec != IntPtr.Zero && !IsWindowVisible(sec))
+                {
+                    ShowWindow(sec, SW_SHOW);
+                    changed = true;
+                }
+                if (changed)
+                {
+                    int sw = GetSystemMetrics(0);
+                    int sh = GetSystemMetrics(1);
+                    if (sw > 0 && sh > 0 && tray != IntPtr.Zero && GetWindowRect(tray, out RECT tr))
+                    {
+                        RECT wa = new RECT();
+                        if (SystemParametersInfo(SPI_GETWORKAREA, 0, ref wa, 0))
+                        {
+                            int trayHeight = tr.Bottom - tr.Top;
+                            int targetBottom = (tr.Top > sh / 2 && tr.Top < sh && trayHeight > 10 && trayHeight < sh / 3) ? tr.Top : (sh - 48);
+                            if (wa.Bottom >= sh && targetBottom < sh)
+                            {
+                                RECT fixedWa = new RECT { Left = 0, Top = 0, Right = sw, Bottom = targetBottom };
+                                SystemParametersInfo(SPI_SETWORKAREA, 0, ref fixedWa, SPIF_SENDCHANGE);
+                            }
+                        }
+                    }
+                    System.Threading.Interlocked.Increment(ref _instantRestoreCount);
+                }
+                return changed;
+            }
+            catch { return false; }
+            finally { System.Threading.Interlocked.Exchange(ref _restoringTray, 0); }
+        }
+
         public static string GetTaskbarSummary()
         {
             try

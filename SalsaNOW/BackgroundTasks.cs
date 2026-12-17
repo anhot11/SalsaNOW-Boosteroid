@@ -517,63 +517,38 @@ namespace SalsaNOW
                     FixWinlogonRegistry();
                     ClearExplorerPolicyRestrictions();
 
-                    try
+                    var deniedUx = new System.Collections.Generic.List<string>();
+                    TrySetHkcuDwords(@"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", deniedUx,
+                        new System.Collections.Generic.KeyValuePair<string, int>("TaskbarAutoHide", 0),
+                        new System.Collections.Generic.KeyValuePair<string, int>("TaskbarAutoHideInTabletMode", 0),
+                        new System.Collections.Generic.KeyValuePair<string, int>("HideFileExt", 0),
+                        new System.Collections.Generic.KeyValuePair<string, int>("Hidden", 1),
+                        new System.Collections.Generic.KeyValuePair<string, int>("LaunchTo", 1),
+                        new System.Collections.Generic.KeyValuePair<string, int>("TaskbarDa", 0),
+                        new System.Collections.Generic.KeyValuePair<string, int>("TaskbarMn", 0));
+
+                    if (darkTheme)
                     {
-                        const string explorerAdvanced = @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
-                        using (var adv = Registry.CurrentUser.CreateSubKey(explorerAdvanced, true))
-                        {
-                            if (adv != null)
-                            {
-                                adv.SetValue("TaskbarAutoHide", 0, RegistryValueKind.DWord);
-                                adv.SetValue("TaskbarAutoHideInTabletMode", 0, RegistryValueKind.DWord);
-                                adv.SetValue("HideFileExt", 0, RegistryValueKind.DWord);
-                                adv.SetValue("Hidden", 1, RegistryValueKind.DWord);
-                                adv.SetValue("LaunchTo", 1, RegistryValueKind.DWord);
-                                adv.SetValue("TaskbarDa", 0, RegistryValueKind.DWord);
-                                adv.SetValue("TaskbarMn", 0, RegistryValueKind.DWord);
-                            }
-                        }
-
-                        if (darkTheme)
-                        {
-                            using (var pers = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", true))
-                            {
-                                if (pers != null)
-                                {
-                                    pers.SetValue("AppsUseLightTheme", 0, RegistryValueKind.DWord);
-                                    pers.SetValue("SystemUsesLightTheme", 0, RegistryValueKind.DWord);
-                                    pers.SetValue("EnableTransparency", 1, RegistryValueKind.DWord);
-                                }
-                            }
-                        }
-
-                        try
-                        {
-                            using (var dsh = Registry.CurrentUser.CreateSubKey(@"Software\Policies\Microsoft\Dsh", true))
-                            {
-                                if (dsh != null) dsh.SetValue("AllowWidgets", 0, RegistryValueKind.DWord);
-                            }
-                            using (var feeds = Registry.CurrentUser.CreateSubKey(@"Software\Policies\Microsoft\Windows\Windows Feeds", true))
-                            {
-                                if (feeds != null) feeds.SetValue("EnableFeeds", 0, RegistryValueKind.DWord);
-                            }
-                        }
-                        catch { }
-
-                        string patchLog = "";
-                        patchLog += TryPatchStuckRectsSettings(@"Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects3");
-                        TryPatchStuckRectsSettings(@"Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects2");
-
-                        NativeMethods.BroadcastSettingChange("ImmersiveColorSet");
-                        NativeMethods.BroadcastSettingChange("TraySettings");
-
-                        SalsaLogger.Info("Taskbar & Explorer UX applied (Dark=" + darkTheme + ", Widgets=off)" +
-                            (string.IsNullOrEmpty(patchLog) ? "" : " + StuckRects3=" + patchLog));
+                        TrySetHkcuDwords(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", deniedUx,
+                            new System.Collections.Generic.KeyValuePair<string, int>("AppsUseLightTheme", 0),
+                            new System.Collections.Generic.KeyValuePair<string, int>("SystemUsesLightTheme", 0),
+                            new System.Collections.Generic.KeyValuePair<string, int>("EnableTransparency", 1));
                     }
-                    catch (Exception ex)
-                    {
-                        SalsaLogger.Error("Failed to apply taskbar visibility registry: " + ex.Message);
-                    }
+
+                    TrySetHkcuDwords(@"Software\Policies\Microsoft\Dsh", deniedUx,
+                        new System.Collections.Generic.KeyValuePair<string, int>("AllowWidgets", 0));
+                    TrySetHkcuDwords(@"Software\Policies\Microsoft\Windows\Windows Feeds", deniedUx,
+                        new System.Collections.Generic.KeyValuePair<string, int>("EnableFeeds", 0));
+
+                    string patchLog = TryPatchStuckRectsSettings(@"Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects3");
+                    TryPatchStuckRectsSettings(@"Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects2");
+
+                    NativeMethods.BroadcastSettingChange("ImmersiveColorSet");
+                    NativeMethods.BroadcastSettingChange("TraySettings");
+
+                    SalsaLogger.Info("Taskbar & Explorer UX applied (Dark=" + darkTheme + ", Widgets=off)" +
+                        (string.IsNullOrEmpty(patchLog) ? "" : " + StuckRects3=" + patchLog) +
+                        (deniedUx.Count > 0 ? " [partial skipped: " + string.Join(", ", deniedUx) + "]" : ""));
 
                     if (token.IsCancellationRequested) return;
 
@@ -839,6 +814,30 @@ namespace SalsaNOW
             catch { }
             if (removed > 0) SalsaLogger.Info("Cleaned " + removed + " stale temp/diag file(s) from RuntimeData.");
             return removed;
+        }
+
+        static void TrySetHkcuDwords(string subKey, System.Collections.Generic.List<string> failedNames, params System.Collections.Generic.KeyValuePair<string, int>[] entries)
+        {
+            try
+            {
+                using (var key = Registry.CurrentUser.CreateSubKey(subKey, true))
+                {
+                    if (key == null)
+                    {
+                        failedNames?.Add(subKey + "(null)");
+                        return;
+                    }
+                    foreach (var kv in entries)
+                    {
+                        try { key.SetValue(kv.Key, kv.Value, RegistryValueKind.DWord); }
+                        catch (Exception ex) { failedNames?.Add(kv.Key + ":" + ex.GetType().Name); }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                failedNames?.Add(subKey + ":" + ex.GetType().Name);
+            }
         }
 
         static string TryPatchStuckRectsSettings(string explorerSubKey)

@@ -1,0 +1,638 @@
+using Microsoft.Win32;
+using Newtonsoft.Json.Linq;
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace SalsaNOW
+{
+    // Persists the Steam account's browser profile (Waterfox cookies/logins/prefs) and
+    // host-game save data across ephemeral Boosteroid sessions using authenticated encryption.
+    internal static class DataSync
+    {
+        private static readonly byte[] ArchiveMagic = Encoding.ASCII.GetBytes("SNW2");
+        private static int _uploading = 0;
+        private static string _lastSignature = null;
+        private static string _topicOverride = null;
+        private static string _secretKey = null;
+        private static string _lastUrl = null;
+
+        private static readonly HashSet<string> ExcludedDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "cache2", "startupCache", "thumbnails", "crashes", "minidumps",
+            "saved-telemetry-pings", "sessionstore-backups", "shader-cache",
+            "gpucache", "dawncache", "code cache", "cache", "jumpListCache",
+            "safebrowsing", "datareporting"
+        };
+
+        private static readonly HashSet<string> ExcludedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "lock", ".parentlock", "parent.lock"
+        };
+
+        public static void Configure(string topic, string secretKey = null)
+        {
+            if (!string.IsNullOrWhiteSpace(topic)) _topicOverride = topic.Trim();
+            if (!string.IsNullOrWhiteSpace(secretKey)) _secretKey = secretKey.Trim();
+        }
+
+        public static void SetDefaultSecret(string fallbackSecret)
+        {
+            if (string.IsNullOrWhiteSpace(_secretKey) && !string.IsNullOrWhiteSpace(fallbackSecret))
+                _secretKey = fallbackSecret.Trim();
+        }
+
+        static string GetEffectiveSecret()
+        {
+            if (!string.IsNullOrWhiteSpace(_secretKey)) return _secretKey;
+            string env = Environment.GetEnvironmentVariable("SALSA_SAVE_KEY");
+            return string.IsNullOrWhiteSpace(env) ? "" : env.Trim();
+        }
+
+        public static bool HasSecretConfigured()
+        {
+            return !string.IsNullOrEmpty(GetEffectiveSecret());
+        }
+
+        static string Sha256Hex(string input)
+        {
+            using (var sha = SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(input));
+                var sb = new StringBuilder(hash.Length * 2);
+                foreach (byte b in hash) sb.Append(b.ToString("x2"));
+                return sb.ToString();
+            }
+        }
+
+        public static string GetTopic()
+        {
+            if (!string.IsNullOrWhiteSpace(_topicOverride)) return _topicOverride;
+            string env = Environment.GetEnvironmentVariable("SALSA_SAVE_TOPIC");
+            if (!string.IsNullOrWhiteSpace(env)) return env.Trim();
+            string acct = GetSteamAccountId();
+            string secret = GetEffectiveSecret();
+            if (string.IsNullOrEmpty(acct) || string.IsNullOrEmpty(secret))
+                return "bsave_unconfigured";
+            return "bsave_" + Sha256Hex(secret + ":" + acct).Substring(0, 16);
+        }
+
+        public static string GetSteamAccountId()
+        {
+            try
+            {
+                using (var k = Registry.CurrentUser.OpenSubKey(@"Software\Valve\Steam\ActiveProcess", false))
+                {
+                    if (k != null)
+                    {
+                        object v = k.GetValue("ActiveUser");
+                        if (v != null)
+                        {
+                            int id = Convert.ToInt32(v);
+                            if (id > 0) return id.ToString();
+                        }
+                    }
+                }
+            }
+            catch { }
+            return "";
+        }
+
+        public static string GetSteamRoot()
+        {
+            try
+            {
+                using (var k = Registry.CurrentUser.OpenSubKey(@"Software\Valve\Steam", false))
+                {
+                    string p = Convert.ToString(k != null ? k.GetValue("SteamPath") : null) ?? "";
+                    if (!string.IsNullOrEmpty(p)) return p.Replace('/', '\\');
+                }
+            }
+            catch { }
+            return @"C:\Program Files (x86)\Steam";
+        }
+
+        public static int GetRunningSteamAppId()
+        {
+            try
+            {
+                using (var apps = Registry.CurrentUser.OpenSubKey(@"Software\Valve\Steam\Apps", false))
+                {
+                    if (apps != null)
+                    {
+                        foreach (string sub in apps.GetSubKeyNames())
+                        {
+                            try
+                            {
+                                using (var sk = apps.OpenSubKey(sub, false))
+                                {
+                                    object r = sk != null ? sk.GetValue("Running") : null;
+                                    if (r != null && Convert.ToInt32(r) == 1)
+                                    {
+                                        int id;
+                                        if (int.TryParse(sub, out id)) return id;
+                                    }
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                }
+            }
+            catch { }
+            return 0;
+        }
+
+        static string GetGameName(string exeLoc)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(exeLoc)) return "";
+                string dir = Path.GetDirectoryName(exeLoc);
+                if (string.IsNullOrEmpty(dir)) return "";
+                return Path.GetFileName(dir.TrimEnd('\\', '/'));
+            }
+            catch { return ""; }
+        }
+
+        static string GetRoaming() { return Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData); }
+        static string GetLocal() { return Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData); }
+        static string GetDocuments() { return Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments); }
+        static string GetSavedGames()
+        {
+            try
+            {
+                string p = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Saved Games");
+                return p;
+            }
+            catch { return ""; }
+        }
+
+        public static async Task RestoreAsync(string globalDirectory, string exeLoc, CancellationToken token)
+        {
+            string secret = GetEffectiveSecret();
+            if (string.IsNullOrEmpty(secret))
+            {
+                Log("DataSync: disabled (no --save-key or private webhook secret configured)");
+                return;
+            }
+            string acct = GetSteamAccountId();
+            if (string.IsNullOrEmpty(acct))
+            {
+                Log("DataSync: no Steam account id; restore skipped");
+                return;
+            }
+
+            string topic = GetTopic();
+            string tempJson = Path.Combine(Path.GetTempPath(), "rh_ntfy_" + Guid.NewGuid().ToString("N") + ".json");
+            string tempEnc = Path.Combine(Path.GetTempPath(), "rh_save_" + Guid.NewGuid().ToString("N") + ".bin");
+            string tempZip = Path.Combine(Path.GetTempPath(), "rh_save_" + Guid.NewGuid().ToString("N") + ".zip");
+            string tempDir = Path.Combine(Path.GetTempPath(), "rh_save_" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                await NetUtils.DownloadFileAsync("https://ntfy.sh/" + topic + "/json?poll=1&since=all", tempJson, 8000, 2).ConfigureAwait(false);
+                string url = null;
+                if (File.Exists(tempJson))
+                {
+                    foreach (string line in File.ReadAllLines(tempJson))
+                    {
+                        try
+                        {
+                            var jo = JObject.Parse(line);
+                            string msg = Convert.ToString(jo["message"]) ?? "";
+                            var m = Regex.Match(msg, @"https?://sendit\.sh/[^\s""'<>]+", RegexOptions.IgnoreCase);
+                            if (m.Success) url = m.Value.Trim();
+                        }
+                        catch { }
+                    }
+                }
+
+                if (string.IsNullOrEmpty(url))
+                {
+                    Log("DataSync: no saved data found for account " + acct);
+                    return;
+                }
+
+                await NetUtils.DownloadFileAsync(url, tempEnc, 30000, 2).ConfigureAwait(false);
+                if (!File.Exists(tempEnc) || new FileInfo(tempEnc).Length < 60)
+                {
+                    Log("DataSync: saved archive missing/empty from " + url);
+                    return;
+                }
+
+                byte[] plainZip = DecryptArchive(File.ReadAllBytes(tempEnc), secret);
+                File.WriteAllBytes(tempZip, plainZip);
+
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+                ZipFile.ExtractToDirectory(tempZip, tempDir);
+
+                string roaming = GetRoaming();
+                string local = GetLocal();
+                string docs = GetDocuments();
+                string savedGames = GetSavedGames();
+                string steamRoot = GetSteamRoot();
+
+                CopyOverwrite(Path.Combine(tempDir, "Roaming"), roaming);
+                CopyOverwrite(Path.Combine(tempDir, "Local"), local);
+                CopyOverwrite(Path.Combine(tempDir, "Documents"), docs);
+                CopyOverwrite(Path.Combine(tempDir, "SavedGames"), savedGames);
+                CopyOverwrite(Path.Combine(tempDir, "SteamUserdata"), Path.Combine(steamRoot, "userdata", acct));
+
+                string gameDir = "";
+                try { if (!string.IsNullOrEmpty(exeLoc)) gameDir = Path.GetDirectoryName(exeLoc); } catch { }
+                if (!string.IsNullOrEmpty(gameDir))
+                    CopyOverwrite(Path.Combine(tempDir, "GameFiles"), gameDir);
+
+                CleanWaterfoxLocks(Path.Combine(roaming, "Waterfox", "Profiles"));
+                CleanWaterfoxLocks(Path.Combine(local, "Waterfox", "Profiles"));
+
+                _lastUrl = url;
+                Log("DataSync: restored save from " + url + " (account " + acct + ")");
+            }
+            catch (Exception ex)
+            {
+                Log("DataSync: restore failed: " + ex.Message);
+            }
+            finally
+            {
+                try { if (File.Exists(tempJson)) File.Delete(tempJson); } catch { }
+                try { if (File.Exists(tempEnc)) File.Delete(tempEnc); } catch { }
+                try { if (File.Exists(tempZip)) File.Delete(tempZip); } catch { }
+                try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { }
+            }
+        }
+
+        public static void StartPeriodicUpload(string globalDirectory, string exeLoc, CancellationToken token)
+        {
+            _ = Task.Run(async () =>
+            {
+                int delayMs = 10000;
+                while (!token.IsCancellationRequested)
+                {
+                    try { await Task.Delay(delayMs, token).ConfigureAwait(false); } catch { break; }
+                    delayMs = 30000;
+                    try { await UploadNowAsync(globalDirectory, exeLoc, token, 180000).ConfigureAwait(false); } catch { }
+                }
+            }, token);
+        }
+
+        public static async Task UploadNowAsync(string globalDirectory, string exeLoc, CancellationToken token, int timeoutMs = 60000)
+        {
+            string secret = GetEffectiveSecret();
+            if (string.IsNullOrEmpty(secret)) return;
+            if (Interlocked.Exchange(ref _uploading, 1) != 0) return;
+            string staging = Path.Combine(Path.GetTempPath(), "rh_stage_" + Guid.NewGuid().ToString("N"));
+            string zipPath = Path.Combine(Path.GetTempPath(), "rh_save_" + Guid.NewGuid().ToString("N") + ".zip");
+            try
+            {
+                string acct = GetSteamAccountId();
+                if (string.IsNullOrEmpty(acct)) return;
+
+                string sig = ComputeSignature(exeLoc, acct);
+                if (sig == _lastSignature) return;
+
+                Directory.CreateDirectory(staging);
+                string roaming = GetRoaming();
+                string local = GetLocal();
+                string docs = GetDocuments();
+                string savedGames = GetSavedGames();
+                string steamRoot = GetSteamRoot();
+                string gameName = GetGameName(exeLoc);
+                int appId = GetRunningSteamAppId();
+
+                CopyShared(Path.Combine(roaming, "Waterfox"), Path.Combine(staging, "Roaming", "Waterfox"));
+                CopyShared(Path.Combine(local, "Waterfox"), Path.Combine(staging, "Local", "Waterfox"));
+
+                if (!string.IsNullOrEmpty(gameName))
+                {
+                    CopyShared(Path.Combine(roaming, gameName), Path.Combine(staging, "Roaming", gameName));
+                    CopyShared(Path.Combine(local, gameName), Path.Combine(staging, "Local", gameName));
+                    CopyShared(Path.Combine(docs, gameName), Path.Combine(staging, "Documents", gameName));
+                    if (!string.IsNullOrEmpty(savedGames))
+                        CopyShared(Path.Combine(savedGames, gameName), Path.Combine(staging, "SavedGames", gameName));
+                }
+
+                if (appId > 0)
+                {
+                    string userdataApp = Path.Combine(steamRoot, "userdata", acct, appId.ToString());
+                    CopyShared(userdataApp, Path.Combine(staging, "SteamUserdata", appId.ToString()));
+                }
+
+                // Save-like files in the host game folder (root only)
+                try
+                {
+                    string gameDir = Path.GetDirectoryName(exeLoc);
+                    if (!string.IsNullOrEmpty(gameDir) && Directory.Exists(gameDir))
+                    {
+                        string gameFilesStage = Path.Combine(staging, "GameFiles");
+                        foreach (string f in Directory.GetFiles(gameDir))
+                        {
+                            string name = Path.GetFileName(f);
+                            string low = name.ToLowerInvariant();
+                            if (low.EndsWith(".sav") || low.EndsWith(".save") ||
+                                low.StartsWith("save") || low.StartsWith("settings"))
+                            {
+                                try
+                                {
+                                    Directory.CreateDirectory(gameFilesStage);
+                                    CopyFileShared(f, Path.Combine(gameFilesStage, name));
+                                }
+                                catch { }
+                            }
+                        }
+                    }
+                }
+                catch { }
+
+                if (!Directory.EnumerateFiles(staging, "*", SearchOption.AllDirectories).Any())
+                {
+                    Log("DataSync: nothing to upload for account " + acct);
+                    return;
+                }
+
+                ZipFile.CreateFromDirectory(staging, zipPath, CompressionLevel.Optimal, false);
+                byte[] plainBytes = File.ReadAllBytes(zipPath);
+                byte[] encBytes = EncryptArchive(plainBytes, secret);
+                string resp = await NetUtils.UploadFilePutAsync("https://sendit.sh/save.bin", encBytes, "application/octet-stream", timeoutMs).ConfigureAwait(false);
+                var m = Regex.Match(resp ?? "", @"https?://sendit\.sh/[^\s""'<>]+", RegexOptions.IgnoreCase);
+                string url = m.Success ? m.Value.Trim() : (resp ?? "").Trim();
+                if (string.IsNullOrEmpty(url))
+                {
+                    Log("DataSync: upload returned no URL");
+                    return;
+                }
+
+                await NetUtils.UploadPostAsync("https://ntfy.sh/" + GetTopic(), url, 8000).ConfigureAwait(false);
+                _lastSignature = sig;
+                _lastUrl = url;
+                Log("DataSync: uploaded encrypted save (" + encBytes.Length + " bytes) -> " + url);
+            }
+            catch (Exception ex)
+            {
+                Log("DataSync: upload failed: " + ex.Message);
+            }
+            finally
+            {
+                try { if (Directory.Exists(staging)) Directory.Delete(staging, true); } catch { }
+                try { if (File.Exists(zipPath)) File.Delete(zipPath); } catch { }
+                Interlocked.Exchange(ref _uploading, 0);
+            }
+        }
+
+        static string ComputeSignature(string exeLoc, string acct)
+        {
+            var sb = new StringBuilder();
+            string roaming = GetRoaming();
+            string local = GetLocal();
+            string docs = GetDocuments();
+            string savedGames = GetSavedGames();
+            string steamRoot = GetSteamRoot();
+            string gameName = GetGameName(exeLoc);
+            int appId = GetRunningSteamAppId();
+
+            AppendFolderSignature(sb, Path.Combine(roaming, "Waterfox"));
+            AppendFolderSignature(sb, Path.Combine(local, "Waterfox"));
+            if (!string.IsNullOrEmpty(gameName))
+            {
+                AppendFolderSignature(sb, Path.Combine(roaming, gameName));
+                AppendFolderSignature(sb, Path.Combine(local, gameName));
+                AppendFolderSignature(sb, Path.Combine(docs, gameName));
+                if (!string.IsNullOrEmpty(savedGames))
+                    AppendFolderSignature(sb, Path.Combine(savedGames, gameName));
+            }
+            if (appId > 0)
+                AppendFolderSignature(sb, Path.Combine(steamRoot, "userdata", acct, appId.ToString()));
+            return sb.ToString();
+        }
+
+        static void AppendFolderSignature(StringBuilder sb, string dir)
+        {
+            try
+            {
+                if (!Directory.Exists(dir)) return;
+                long maxTicks = 0;
+                long total = 0;
+                int count = 0;
+                foreach (string f in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
+                {
+                    try
+                    {
+                        string name = Path.GetFileName(f);
+                        if (ExcludedFiles.Contains(name)) continue;
+                        var fi = new FileInfo(f);
+                        if (fi.Length > 50L * 1024 * 1024) continue;
+                        if (fi.LastWriteTimeUtc.Ticks > maxTicks) maxTicks = fi.LastWriteTimeUtc.Ticks;
+                        total += fi.Length;
+                        count++;
+                    }
+                    catch { }
+                }
+                sb.Append(dir).Append('|').Append(maxTicks).Append('|').Append(total).Append('|').Append(count).Append(';');
+            }
+            catch { }
+        }
+
+        static void CopyShared(string src, string dst)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(src) || !Directory.Exists(src)) return;
+                Directory.CreateDirectory(dst);
+                foreach (string dir in Directory.EnumerateDirectories(src, "*", SearchOption.AllDirectories))
+                {
+                    string name = Path.GetFileName(dir);
+                    if (ExcludedDirs.Contains(name)) continue;
+                    string rel = dir.Substring(src.Length).TrimStart('\\', '/');
+                    Directory.CreateDirectory(Path.Combine(dst, rel));
+                }
+                foreach (string f in Directory.EnumerateFiles(src, "*", SearchOption.AllDirectories))
+                {
+                    string name = Path.GetFileName(f);
+                    if (ExcludedFiles.Contains(name)) continue;
+                    string rel = f.Substring(src.Length).TrimStart('\\', '/');
+                    string relDir = Path.GetDirectoryName(rel) ?? "";
+                    if (relDir.Split('\\', '/').Any(part => ExcludedDirs.Contains(part))) continue;
+                    try
+                    {
+                        var fi = new FileInfo(f);
+                        if (fi.Length > 50L * 1024 * 1024) continue;
+                        string outPath = Path.Combine(dst, rel);
+                        Directory.CreateDirectory(Path.GetDirectoryName(outPath));
+                        CopyFileShared(f, outPath);
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+        }
+
+        static void CopyFileShared(string src, string dst)
+        {
+            using (var input = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var output = new FileStream(dst, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                input.CopyTo(output);
+            }
+        }
+
+        static void CopyOverwrite(string src, string dst)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(src) || !Directory.Exists(src)) return;
+                if (string.IsNullOrEmpty(dst)) return;
+                Directory.CreateDirectory(dst);
+                foreach (string dir in Directory.EnumerateDirectories(src, "*", SearchOption.AllDirectories))
+                {
+                    string rel = dir.Substring(src.Length).TrimStart('\\', '/');
+                    Directory.CreateDirectory(Path.Combine(dst, rel));
+                }
+                foreach (string f in Directory.EnumerateFiles(src, "*", SearchOption.AllDirectories))
+                {
+                    string rel = f.Substring(src.Length).TrimStart('\\', '/');
+                    string outPath = Path.Combine(dst, rel);
+                    Directory.CreateDirectory(Path.GetDirectoryName(outPath));
+                    File.Copy(f, outPath, true);
+                }
+            }
+            catch { }
+        }
+
+        static void CleanWaterfoxLocks(string profilesDir)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(profilesDir) || !Directory.Exists(profilesDir)) return;
+                foreach (string f in Directory.EnumerateFiles(profilesDir, "*", SearchOption.AllDirectories))
+                {
+                    string name = Path.GetFileName(f);
+                    if (name.Equals("lock", StringComparison.OrdinalIgnoreCase) ||
+                        name.Equals(".parentlock", StringComparison.OrdinalIgnoreCase) ||
+                        name.Equals("parent.lock", StringComparison.OrdinalIgnoreCase))
+                    {
+                        try { File.Delete(f); } catch { }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        static void DeriveKeys(string secret, out byte[] encKey, out byte[] macKey)
+        {
+            using (var sha = SHA256.Create())
+            {
+                encKey = sha.ComputeHash(Encoding.UTF8.GetBytes("enc:" + secret));
+                macKey = sha.ComputeHash(Encoding.UTF8.GetBytes("mac:" + secret));
+            }
+        }
+
+        internal static byte[] EncryptArchive(byte[] plainBytes, string secret)
+        {
+            byte[] encKey, macKey;
+            DeriveKeys(secret, out encKey, out macKey);
+            byte[] iv = new byte[16];
+            using (var rng = RandomNumberGenerator.Create())
+                rng.GetBytes(iv);
+
+            byte[] cipher;
+            using (var aes = Aes.Create())
+            {
+                aes.Key = encKey;
+                aes.IV = iv;
+                aes.Mode = CipherMode.CBC;
+                aes.Padding = PaddingMode.PKCS7;
+                using (var ms = new MemoryStream())
+                using (var cs = new CryptoStream(ms, aes.CreateEncryptor(), CryptoStreamMode.Write))
+                {
+                    cs.Write(plainBytes, 0, plainBytes.Length);
+                    cs.FlushFinalBlock();
+                    cipher = ms.ToArray();
+                }
+            }
+
+            byte[] payload = new byte[ArchiveMagic.Length + iv.Length + cipher.Length];
+            Buffer.BlockCopy(ArchiveMagic, 0, payload, 0, ArchiveMagic.Length);
+            Buffer.BlockCopy(iv, 0, payload, ArchiveMagic.Length, iv.Length);
+            Buffer.BlockCopy(cipher, 0, payload, ArchiveMagic.Length + iv.Length, cipher.Length);
+
+            byte[] mac;
+            using (var hmac = new HMACSHA256(macKey))
+                mac = hmac.ComputeHash(payload);
+
+            byte[] result = new byte[payload.Length + mac.Length];
+            Buffer.BlockCopy(payload, 0, result, 0, payload.Length);
+            Buffer.BlockCopy(mac, 0, result, payload.Length, mac.Length);
+            return result;
+        }
+
+        internal static byte[] DecryptArchive(byte[] blob, string secret)
+        {
+            if (blob == null || blob.Length < ArchiveMagic.Length + 16 + 16 + 32)
+                throw new CryptographicException("Archive too short");
+            for (int i = 0; i < ArchiveMagic.Length; i++)
+                if (blob[i] != ArchiveMagic[i]) throw new CryptographicException("Unsupported save format");
+
+            byte[] encKey, macKey;
+            DeriveKeys(secret, out encKey, out macKey);
+            int payloadLen = blob.Length - 32;
+            byte[] computedMac;
+            using (var hmac = new HMACSHA256(macKey))
+                computedMac = hmac.ComputeHash(blob, 0, payloadLen);
+
+            int diff = 0;
+            for (int i = 0; i < 32; i++) diff |= computedMac[i] ^ blob[payloadLen + i];
+            if (diff != 0) throw new CryptographicException("Invalid key or corrupted archive");
+
+            byte[] iv = new byte[16];
+            Buffer.BlockCopy(blob, ArchiveMagic.Length, iv, 0, 16);
+            int cipherOffset = ArchiveMagic.Length + 16;
+            int cipherLen = payloadLen - cipherOffset;
+
+            using (var aes = Aes.Create())
+            {
+                aes.Key = encKey;
+                aes.IV = iv;
+                aes.Mode = CipherMode.CBC;
+                aes.Padding = PaddingMode.PKCS7;
+                using (var ms = new MemoryStream())
+                using (var cs = new CryptoStream(ms, aes.CreateDecryptor(), CryptoStreamMode.Write))
+                {
+                    cs.Write(blob, cipherOffset, cipherLen);
+                    cs.FlushFinalBlock();
+                    return ms.ToArray();
+                }
+            }
+        }
+
+        internal static void RunCryptoSelfTest()
+        {
+            byte[] sample = Encoding.UTF8.GetBytes("waterfox-cookies-test-payload-1234567890");
+            byte[] enc = EncryptArchive(sample, "secret-key-A");
+            byte[] dec = DecryptArchive(enc, "secret-key-A");
+            if (!dec.SequenceEqual(sample)) throw new Exception("DataSync decrypt mismatch");
+
+            bool wrongRejected = false;
+            try { DecryptArchive(enc, "wrong-key"); } catch (CryptographicException) { wrongRejected = true; }
+            if (!wrongRejected) throw new Exception("DataSync accepted wrong key");
+
+            byte[] tampered = (byte[])enc.Clone();
+            tampered[tampered.Length / 2] ^= 0x5A;
+            bool tamperRejected = false;
+            try { DecryptArchive(tampered, "secret-key-A"); } catch (CryptographicException) { tamperRejected = true; }
+            if (!tamperRejected) throw new Exception("DataSync accepted tampered ciphertext");
+        }
+
+        static void Log(string msg)
+        {
+            try { SalsaLogger.Info(msg); } catch { }
+            try { TimelineMonitor.Record(msg); } catch { }
+        }
+    }
+}

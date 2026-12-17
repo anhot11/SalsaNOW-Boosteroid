@@ -36,6 +36,11 @@ namespace SalsaNOW
         private static bool noHandleClose = false;
         private static bool keepAlive = true;
         private static bool enableAntiIdle = true;
+        private static bool enableSessionLock = true;
+        private static bool enableSaveSync = true;
+        private static string saveTopic = null;
+        private static string saveKey = null;
+        private static bool enableDump = false;
         private static bool enableDarkTheme = true;
         private static bool optimizeGpu = false;
         private static bool openBrowser = false;
@@ -95,6 +100,13 @@ namespace SalsaNOW
                 else if (a == "--keep-alive") keepAlive = true;
                 else if (a == "--no-keep-alive") keepAlive = false;
                 else if (a == "--no-anti-idle") enableAntiIdle = false;
+                else if (a == "--no-session-lock") enableSessionLock = false;
+                else if (a == "--session-lock") enableSessionLock = true;
+                else if (a == "--no-save-sync") enableSaveSync = false;
+                else if (a == "--save-sync") enableSaveSync = true;
+                else if (a == "--save-topic" && i + 1 < args.Length) { saveTopic = args[++i]; flags.Add(saveTopic); }
+                else if (a == "--save-key" && i + 1 < args.Length) { saveKey = args[++i]; flags.Add("--save-key ***"); }
+                else if (a == "--dump") enableDump = true;
                 else if (a == "--no-dark") enableDarkTheme = false;
                 else if (a == "--optimize-gpu") optimizeGpu = true;
                 else if (a == "--open-browser") openBrowser = true;
@@ -104,6 +116,8 @@ namespace SalsaNOW
                 else if (a == "--diag-hook" && i + 1 < args.Length) { diagHookUrl = args[++i]; }
             }
             activeFlagsSummary = string.Join(" ", flags);
+            DataSync.Configure(saveTopic, saveKey);
+            DataSync.SetDefaultSecret(DiagCollector.ResolveWebhookUrl(diagHookUrl));
 
             if (showHelp)
             {
@@ -167,6 +181,11 @@ namespace SalsaNOW
             if (!diagOnly && !skipDnsFix)
                 NetUtils.EnsureSystemDnsBypassed(!exitAfterSetup);
 
+            // Start SessionLock immediately after DNS pinning so main.exe & LaunchersHelper
+            // are frozen before Boosteroid's ~2m termination check can fire.
+            if (!diagOnly && !exitAfterSetup && enableSessionLock)
+                SessionLock.Start(cts.Token);
+
             if (autoUploadDiag && !skipDiag)
                 _ = Task.Run(() => DiagCollector.PrewarmWebhookHost(diagHookUrl));
 
@@ -196,6 +215,17 @@ namespace SalsaNOW
             await Task.WhenAll(prepTask, appsTask, preUploadTask);
             sw.Stop();
 
+            if (!diagOnly && enableSaveSync)
+            {
+                try
+                {
+                    if (DataSync.HasSecretConfigured())
+                        SalsaLogger.Info("DataSync: restore starting (account=" + DataSync.GetSteamAccountId() + ")");
+                    await DataSync.RestoreAsync(globalDirectory, exeLoc, cts.Token);
+                }
+                catch (Exception ex) { SalsaLogger.Warn("DataSync restore failed: " + ex.Message); }
+            }
+
             WriteTestSuiteLaunchers(exeLoc);
 
             if (!diagOnly && enablePersist && !exitAfterSetup)
@@ -224,11 +254,16 @@ namespace SalsaNOW
                 await DiagCollector.WriteAndUploadDiagnosticsAsync(globalDirectory, exeLoc, sw.ElapsedMilliseconds, autoUploadDiag, "boot", diagHookUrl, activeFlagsSummary);
                 if (!exitAfterSetup)
                 {
-                    TimelineMonitor.Start(globalDirectory, diagHookUrl, cts.Token, enableAntiIdle);
+                    TimelineMonitor.Start(globalDirectory, diagHookUrl, cts.Token, enableAntiIdle, exeLoc);
                     if (autoUploadDiag)
                         StartPeriodicTelemetry(exeLoc, sw.ElapsedMilliseconds);
                 }
             }
+
+            if (!exitAfterSetup && enableSaveSync && DataSync.HasSecretConfigured())
+                DataSync.StartPeriodicUpload(globalDirectory, exeLoc, cts.Token);
+            if (!exitAfterSetup && !skipDiag && enableDump)
+                DiagDump.Start(globalDirectory, diagHookUrl, cts.Token);
 
             if (exitAfterSetup) return 0;
 
@@ -236,15 +271,22 @@ namespace SalsaNOW
             {
                 try
                 {
-                    using (var hostForm = new Form())
+                    using (var hostForm = new HiddenHostForm())
+                    using (var trayTimer = new System.Windows.Forms.Timer { Interval = 80 })
                     {
-                        hostForm.Text = "Runtime Host";
-                        hostForm.FormBorderStyle = FormBorderStyle.None;
-                        hostForm.ShowInTaskbar = false;
-                        hostForm.StartPosition = FormStartPosition.Manual;
-                        hostForm.Location = new System.Drawing.Point(-32000, -32000);
-                        hostForm.Size = new System.Drawing.Size(1, 1);
-                        hostForm.FormClosing += (s, e) => SendClosingTelemetry("FormClosing:" + e.CloseReason);
+                        trayTimer.Tick += (s, e) => NativeMethods.EnsureTaskbarVisibleFast();
+                        hostForm.Shown += (s, e) =>
+                        {
+                            NativeMethods.StartTaskbarHideHook();
+                            NativeMethods.EnsureTaskbarVisibleFast();
+                            trayTimer.Start();
+                        };
+                        hostForm.FormClosing += (s, e) =>
+                        {
+                            try { trayTimer.Stop(); } catch { }
+                            NativeMethods.StopTaskbarHideHook();
+                            SendClosingTelemetry("FormClosing:" + e.CloseReason);
+                        };
                         Application.Run(hostForm);
                     }
                     return 0;
@@ -296,6 +338,28 @@ namespace SalsaNOW
             {
                 SystemEvents.SessionEnding += (s, e) => SendClosingTelemetry("SessionEnding:" + e.Reason);
                 AppDomain.CurrentDomain.ProcessExit += (s, e) => SendClosingTelemetry("ProcessExit");
+                AppDomain.CurrentDomain.UnhandledException += (s, e) =>
+                {
+                    string err = e.ExceptionObject != null ? e.ExceptionObject.ToString() : "unknown";
+                    if (err.Length > 300) err = err.Substring(0, 300);
+                    SendClosingTelemetry("UnhandledException(term=" + e.IsTerminating + "):" + err.Replace("\r", " ").Replace("\n", " "));
+                };
+                Application.ThreadException += (s, e) =>
+                {
+                    string msg = e.Exception != null ? (e.Exception.GetType().Name + ":" + e.Exception.Message) : "ThreadException";
+                    TimelineMonitor.Record("UI ThreadException: " + msg);
+                    DiagCollector.SendUrgentAlertSync("[watch] UI ThreadException: " + msg, diagHookUrl);
+                };
+                TaskScheduler.UnobservedTaskException += (s, e) =>
+                {
+                    try
+                    {
+                        string msg = e.Exception?.GetBaseException()?.Message ?? "UnobservedTask";
+                        TimelineMonitor.Record("UnobservedTask: " + msg);
+                        e.SetObserved();
+                    }
+                    catch { }
+                };
                 consoleCtrlHandler = ctrlType =>
                 {
                     SendClosingTelemetry("ConsoleCtrl:" + ctrlType);
@@ -306,12 +370,19 @@ namespace SalsaNOW
             catch { }
         }
 
-        static void SendClosingTelemetry(string reason)
+        internal static void SendClosingTelemetry(string reason)
         {
             if (Interlocked.Exchange(ref closingSent, 1) != 0) return;
             try
             {
-                var interesting = new[] { "main", "DXGCap", "LaunchersHelper", "filebeat", "steam", "Brawlhalla", "guest-agent", "tvnserver" };
+                var interesting = new List<string> { "main", "DXGCap", "LaunchersHelper", "filebeat", "steam", "waterfox", "guest-agent", "tvnserver" };
+                try
+                {
+                    string selfName = Path.GetFileNameWithoutExtension(Assembly.GetExecutingAssembly().Location);
+                    if (!string.IsNullOrEmpty(selfName) && !interesting.Contains(selfName, StringComparer.OrdinalIgnoreCase))
+                        interesting.Add(selfName);
+                }
+                catch { }
                 var alive = interesting.Where(n =>
                 {
                     try { return Process.GetProcessesByName(n).Length > 0; } catch { return false; }
@@ -319,6 +390,15 @@ namespace SalsaNOW
                 string msg = string.Format("[closing] reason={0} | idleMs={1} | fg={2} | alive={3}",
                     reason, NativeMethods.GetLastInputIdleMs(), NativeMethods.GetForegroundWindowSummary(), string.Join(",", alive));
                 DiagCollector.SendUrgentAlertSync(msg, diagHookUrl);
+            }
+            catch { }
+            try
+            {
+                if (enableSaveSync && !string.IsNullOrEmpty(globalDirectory))
+                {
+                    string selfExe = Assembly.GetExecutingAssembly().Location;
+                    DataSync.UploadNowAsync(globalDirectory, selfExe, CancellationToken.None, 10000).GetAwaiter().GetResult();
+                }
             }
             catch { }
         }
@@ -381,6 +461,11 @@ namespace SalsaNOW
             Console.WriteLine("  --open-browser     Abre Waterfox al finalizar la instalacion");
             Console.WriteLine("  --optimize-gpu     Aplica prefer-max-performance via NVAPI sin borrar perfiles");
             Console.WriteLine("  --no-anti-idle     Desactiva pulsos anti-inactividad zero-delta");
+            Console.WriteLine("  --no-session-lock  No suspende main.exe/LaunchersHelper ni envia keepalive propio");
+            Console.WriteLine("  --no-save-sync     No restaura/sube el perfil de Waterfox ni los saves de la cuenta");
+            Console.WriteLine("  --save-topic <t>   Topic ntfy para el guardado cifrado");
+            Console.WriteLine("  --save-key <k>     Clave para cifrar el guardado (AES-256 + HMAC-SHA256)");
+            Console.WriteLine("  --dump             Sube volcado forense completo al iniciar");
             Console.WriteLine("  --no-dark          No fuerza tema oscuro en Explorer/Taskbar");
             Console.WriteLine("  --no-explorer      No reinicia Explorer");
             Console.WriteLine("  --no-dns           No configura DNS Split-Horizon");
@@ -434,7 +519,10 @@ namespace SalsaNOW
                     }
                 }
 
-                Console.WriteLine("[PASS] Self-test completed successfully (DNS, TLS, Taskbar, SizeGuard, Diag, EmbeddedApps).");
+                SessionLock.RunLoopbackSelfTest();
+                DataSync.RunCryptoSelfTest();
+
+                Console.WriteLine("[PASS] Self-test completed successfully (DNS, TLS, Taskbar, SizeGuard, Diag, EmbeddedApps, SessionLock, DataSyncCrypto).");
                 return 0;
             }
             catch (Exception ex)
@@ -538,6 +626,31 @@ namespace SalsaNOW
                 return false;
             }
             return true;
+        }
+
+        private sealed class HiddenHostForm : Form
+        {
+            private const int WM_QUERYENDSESSION = 0x0011;
+            private const int WM_ENDSESSION = 0x0016;
+
+            public HiddenHostForm()
+            {
+                Text = "Runtime Host";
+                FormBorderStyle = FormBorderStyle.None;
+                ShowInTaskbar = false;
+                StartPosition = FormStartPosition.Manual;
+                Location = new System.Drawing.Point(-32000, -32000);
+                Size = new System.Drawing.Size(1, 1);
+            }
+
+            protected override void WndProc(ref Message m)
+            {
+                if (m.Msg == WM_QUERYENDSESSION)
+                    SendClosingTelemetry("WndProc:WM_QUERYENDSESSION(lParam=" + m.LParam.ToInt64() + ")");
+                else if (m.Msg == WM_ENDSESSION && m.WParam != IntPtr.Zero)
+                    SendClosingTelemetry("WndProc:WM_ENDSESSION(lParam=" + m.LParam.ToInt64() + ")");
+                base.WndProc(ref m);
+            }
         }
     }
 }

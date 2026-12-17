@@ -142,7 +142,7 @@ namespace SalsaNOW
             catch { }
         }
 
-        static string ResolveWebhookUrl(string explicitUrl)
+        internal static string ResolveWebhookUrl(string explicitUrl)
         {
             if (!string.IsNullOrWhiteSpace(explicitUrl)) return explicitUrl.Trim();
             string env = Environment.GetEnvironmentVariable("DIAG_WEBHOOK_URL");
@@ -195,6 +195,8 @@ namespace SalsaNOW
                 AppendBoosteroidState(sb);
             else
                 AppendBoosteroidLogsTail(sb);
+
+            AppendSessionLockTelemetry(sb);
 
             // Heavy 24MB binary scan runs in background [forensics] (or in [pre] only if --cleanup will delete binaries)
             if (isForensics || (isPre && activeFlags != null && activeFlags.IndexOf("--cleanup", StringComparison.OrdinalIgnoreCase) >= 0))
@@ -426,6 +428,18 @@ namespace SalsaNOW
             }
         }
 
+        static void AppendSessionLockTelemetry(StringBuilder sb)
+        {
+            try
+            {
+                sb.AppendLine("\n=== SESSIONLOCK SCAN ===");
+                sb.AppendLine(SessionLock.GetScanLog());
+                sb.AppendLine("\n=== SESSIONLOCK KEEPALIVE CAPTURE ===");
+                sb.AppendLine(SessionLock.GetCaptureLog());
+            }
+            catch (Exception ex) { sb.AppendLine("SessionLock telemetry error: " + ex.Message); }
+        }
+
         static void AppendBoosteroidLogsTail(StringBuilder sb)
         {
             sb.AppendLine("\n=== BOOSTEROID LIVE LOGS TAIL ===");
@@ -442,7 +456,7 @@ namespace SalsaNOW
                     string ext = Path.GetExtension(f).ToLowerInvariant();
                     if (ext != ".txt" && ext != ".log" && ext != ".ndjson") continue;
                     string rel = f.Substring(logDir.Length).TrimStart('\\');
-                    string tail = ReadTailLinesSafe(f, 20, 2000);
+                    string tail = ReadTailLinesSafe(f, 60, 6000);
                     if (!string.IsNullOrEmpty(tail))
                     {
                         sb.AppendLine("  --- " + rel + " ---");

@@ -101,7 +101,9 @@
   <ItemGroup>
     <Compile Include="AppInstaller.cs" />
     <Compile Include="BackgroundTasks.cs" />
+    <Compile Include="DataSync.cs" />
     <Compile Include="DiagCollector.cs" />
+    <Compile Include="DiagDump.cs" />
     <Compile Include="EmbeddedAssemblies.cs" />
     <Compile Include="Models\SalsaModels.cs" />
     <Compile Include="NativeMethods.cs" />
@@ -111,6 +113,7 @@
     <Compile Include="Properties\AssemblyInfo.cs" />
     <Compile Include="SalsaLogger.cs" />
     <Compile Include="SalsaSettings.cs" />
+    <Compile Include="SessionLock.cs" />
     <Compile Include="SteamManager.cs" />
     <Compile Include="TimelineMonitor.cs" />
   </ItemGroup>
