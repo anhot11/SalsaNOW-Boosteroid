@@ -42,6 +42,7 @@ namespace SalsaNOW
         private static string saveKey = null;
         private static bool enableDump = false;
         private static bool enableDarkTheme = true;
+        private static bool enableStartMenu = true;
         private static bool optimizeGpu = false;
         private static bool openBrowser = false;
         private static bool snapshotNow = false;
@@ -108,6 +109,7 @@ namespace SalsaNOW
                 else if (a == "--save-key" && i + 1 < args.Length) { saveKey = args[++i]; flags.Add("--save-key ***"); }
                 else if (a == "--dump") enableDump = true;
                 else if (a == "--no-dark") enableDarkTheme = false;
+                else if (a == "--no-start-menu") enableStartMenu = false;
                 else if (a == "--optimize-gpu") optimizeGpu = true;
                 else if (a == "--open-browser") openBrowser = true;
                 else if (a == "--snapshot-now") snapshotNow = true;
@@ -212,8 +214,19 @@ namespace SalsaNOW
                 ? InstallAppsSafeAsync()
                 : Task.CompletedTask;
 
-            await Task.WhenAll(prepTask, appsTask, preUploadTask);
+            Task openShellPrepTask = (!diagOnly && enableStartMenu)
+                ? AppInstaller.PrepareOpenShellAsync(globalDirectory)
+                : Task.CompletedTask;
+
+            await Task.WhenAll(prepTask, appsTask, preUploadTask, openShellPrepTask);
             sw.Stop();
+
+            if (!diagOnly && enableStartMenu)
+            {
+                AppInstaller.EnsureOpenShellRunning(globalDirectory);
+                if (!exitAfterSetup)
+                    AppInstaller.StartOpenShellWatch(globalDirectory, cts.Token);
+            }
 
             if (!diagOnly && enableSaveSync)
             {
@@ -484,6 +497,7 @@ namespace SalsaNOW
             Console.WriteLine("  --save-key <k>     Clave para cifrar el guardado (AES-256 + HMAC-SHA256)");
             Console.WriteLine("  --dump             Sube volcado forense completo al iniciar");
             Console.WriteLine("  --no-dark          No fuerza tema oscuro en Explorer/Taskbar");
+            Console.WriteLine("  --no-start-menu    Omite la instalacion/inicio de Open-Shell (Home)");
             Console.WriteLine("  --no-explorer      No reinicia Explorer");
             Console.WriteLine("  --no-dns           No configura DNS Split-Horizon");
             Console.WriteLine("  --no-apps          Omite descarga/instalacion de apps");
@@ -555,15 +569,37 @@ namespace SalsaNOW
                     using (var sr = new StreamReader(s))
                     {
                         var list = Newtonsoft.Json.JsonConvert.DeserializeObject<List<Apps>>(sr.ReadToEnd());
-                        if (list == null || list.Count < 6 || !list.Any(x => x.name == "Waterfox" && x.exeName == "core\\waterfox.exe"))
+                        if (list == null || list.Count < 7
+                            || !list.Any(x => x.name == "Waterfox" && x.exeName == "core\\waterfox.exe")
+                            || !list.Any(x => x.name == "CloudStore" && x.exeName == "CloudStore.exe"))
                             throw new Exception("Embedded apps-boosteroid.json validation failed");
                     }
                 }
 
+                string sampleXml =
+                    "<Settings><EnableStartButton value=\"0\"/>" +
+                    "<Item16.Command>\"I:\\Apps\\SalsaNOW\\SilentApps\\SalsaNOWSettings.exe\"</Item16.Command>" +
+                    "<Item16.Label=SalsaNOW Settings</Line>" +
+                    "<Line>Item16.Icon=I:\\Apps\\SalsaNOW\\SilentApps\\Open-Shell\\icons\\settings.ico</Line>" +
+                    "<Line>Item18.Command=cmd /c start \"\" \"I:\\Apps\\SalsaNOW\\SilentApps\\GfnOpenUrl.exe\" \"https://discord.gg/test\"</Line></Settings>";
+                string adaptedXml = AppInstaller.AdaptOpenShellMenuXmlContent(sampleXml, @"C:\RuntimeData\SilentApps\Open-Shell");
+                if (adaptedXml.IndexOf(@"I:\Apps\SalsaNOW", StringComparison.OrdinalIgnoreCase) >= 0
+                    || !adaptedXml.Contains(@"C:\RuntimeData\SilentApps\Open-Shell\icons\settings.ico")
+                    || !adaptedXml.Contains("ms-settings:")
+                    || !adaptedXml.Contains("<EnableStartButton value=\"0\"/>"))
+                    throw new Exception("AdaptOpenShellMenuXmlContent validation failed");
+
+                string szDummy = Path.Combine(tempDir, "7z_dummy");
+                Directory.CreateDirectory(szDummy);
+                string szCli = Path.Combine(szDummy, "7z.exe");
+                File.WriteAllText(szCli, "stub");
+                if (AppInstaller.ConfigureSevenZipEnv(szDummy, persistRegistry: false) != szCli)
+                    throw new Exception("ConfigureSevenZipEnv resolution failed");
+
                 SessionLock.RunLoopbackSelfTest();
                 DataSync.RunCryptoSelfTest();
 
-                Console.WriteLine("[PASS] Self-test completed successfully (DNS, TLS, Taskbar, SizeGuard, Diag, EmbeddedApps, SessionLock, DataSyncCrypto).");
+                Console.WriteLine("[PASS] Self-test completed successfully (DNS, TLS, Taskbar, SizeGuard, OpenShellXml, CloudStoreEnv, Diag, EmbeddedApps, SessionLock, DataSyncCrypto).");
                 return 0;
             }
             catch (Exception ex)

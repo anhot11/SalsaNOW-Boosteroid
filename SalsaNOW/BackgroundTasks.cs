@@ -519,6 +519,7 @@ namespace SalsaNOW
 
                     var deniedUx = new System.Collections.Generic.List<string>();
                     TrySetHkcuDwords(@"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", deniedUx,
+                        new System.Collections.Generic.KeyValuePair<string, int>("TaskbarAl", 0),
                         new System.Collections.Generic.KeyValuePair<string, int>("TaskbarAutoHide", 0),
                         new System.Collections.Generic.KeyValuePair<string, int>("TaskbarAutoHideInTabletMode", 0),
                         new System.Collections.Generic.KeyValuePair<string, int>("HideFileExt", 0),
@@ -546,7 +547,7 @@ namespace SalsaNOW
                     NativeMethods.BroadcastSettingChange("ImmersiveColorSet");
                     NativeMethods.BroadcastSettingChange("TraySettings");
 
-                    SalsaLogger.Info("Taskbar & Explorer UX applied (Dark=" + darkTheme + ", Widgets=off)" +
+                    SalsaLogger.Info("Taskbar & Explorer UX applied (Dark=" + darkTheme + ", Left=on, Widgets=off)" +
                         (string.IsNullOrEmpty(patchLog) ? "" : " + StuckRects3=" + patchLog) +
                         (deniedUx.Count > 0 ? " [partial skipped: " + string.Join(", ", deniedUx) + "]" : ""));
 
@@ -689,6 +690,7 @@ namespace SalsaNOW
             string[] regTargets = new[]
             {
                 @"HKCU\Software\Explorer++|explorerpp.reg",
+                @"HKCU\Software\OpenShell|openshell.reg",
                 @"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband|taskband.reg"
             };
 

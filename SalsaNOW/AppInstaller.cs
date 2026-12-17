@@ -105,7 +105,6 @@ namespace SalsaNOW
             {
                 try
                 {
-                    string desktopPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Desktop), app.name + ".lnk");
                     string appDir = Path.Combine(globalDirectory, app.name);
                     string appExePath = Path.Combine(globalDirectory, app.exeName);
                     string appZipExe = Path.Combine(appDir, app.exeName);
@@ -132,7 +131,7 @@ namespace SalsaNOW
                             SalsaLogger.Info(app.name + " already exists. Skipping download.");
                         }
 
-                        CreateShortcut(app.name, desktopPath, appExePath, globalDirectory);
+                        CreateAppShortcuts(app.name, appExePath, globalDirectory);
                         if (app.run == "true") Process.Start(appExePath);
                     }
                     else if (isZip || is7z)
@@ -183,14 +182,17 @@ namespace SalsaNOW
                         bool isWaterfox = string.Equals(app.name, "Waterfox", StringComparison.OrdinalIgnoreCase);
                         bool isSystemInformer = string.Equals(app.name, "System Informer", StringComparison.OrdinalIgnoreCase);
                         bool isSevenZip = string.Equals(app.name, "7-Zip", StringComparison.OrdinalIgnoreCase);
+                        bool isCloudStore = string.Equals(app.name, "CloudStore", StringComparison.OrdinalIgnoreCase);
                         string shortcutArgs = isSystemInformer ? "-nokph" : null;
-                        CreateShortcut(app.name, desktopPath, appZipExe, binDir, shortcutArgs);
+                        CreateAppShortcuts(app.name, appZipExe, binDir, shortcutArgs);
                         if (isWaterfox)
                             ConfigureWaterfoxDoh(binDir);
                         else if (isSystemInformer)
                             ConfigureSystemInformer(binDir);
                         else if (isSevenZip)
                             ConfigureArchiveAssociations(appZipExe);
+                        else if (isCloudStore)
+                            ConfigureCloudStore(globalDirectory, appDir, binDir);
                         if (app.run == "true" || (openBrowser && isWaterfox))
                             Process.Start(new ProcessStartInfo(appZipExe) { WorkingDirectory = binDir, UseShellExecute = true });
                     }
@@ -413,6 +415,7 @@ namespace SalsaNOW
                     using (var ek = Registry.CurrentUser.CreateSubKey(@"Software\Classes\" + ext, true))
                         ek?.SetValue("", progId);
                 }
+                ConfigureSevenZipEnv(Path.GetDirectoryName(sevenZipFmExe));
                 NativeMethods.BroadcastSettingChange("Environment");
                 SalsaLogger.Info("Associated .zip/.7z/.rar with 7-Zip (HKCU).");
             }
@@ -420,6 +423,239 @@ namespace SalsaNOW
             {
                 SalsaLogger.Warn("Archive association skipped: " + ex.Message);
             }
+        }
+
+        private const string OpenShellUrl = "https://storage.zortos.me/salsanow/silentapps/Open-Shell.zip";
+        private static readonly object OpenShellLock = new object();
+
+        // Creates shortcuts both on Desktop and inside Start Menu Programs so Open-Shell lists installed apps.
+        private static void CreateAppShortcuts(string name, string target, string workDir, string arguments = null)
+        {
+            string desktopPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Desktop), name + ".lnk");
+            CreateShortcut(name, desktopPath, target, workDir, arguments);
+            try
+            {
+                string programsDir = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
+                if (!string.IsNullOrEmpty(programsDir))
+                {
+                    Directory.CreateDirectory(programsDir);
+                    CreateShortcut(name, Path.Combine(programsDir, name + ".lnk"), target, workDir, arguments);
+                }
+            }
+            catch { }
+        }
+
+        // Exposes portable 7z.exe via CLOUDSTORE_7Z so CloudStore archive extraction works without HKLM 7-Zip install.
+        internal static string ConfigureSevenZipEnv(string binDir, bool persistRegistry = true)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(binDir) || !Directory.Exists(binDir)) return null;
+                string cli = Path.Combine(binDir, "7z.exe");
+                if (!File.Exists(cli)) return null;
+                if (persistRegistry)
+                {
+                    Environment.SetEnvironmentVariable("CLOUDSTORE_7Z", cli, EnvironmentVariableTarget.Process);
+                    using (var env = Registry.CurrentUser.CreateSubKey("Environment", true))
+                        env?.SetValue("CLOUDSTORE_7Z", cli, RegistryValueKind.String);
+                }
+                return cli;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        internal static string GetCloudStoreLibraryPath(string globalDirectory)
+        {
+            const string preferred = @"C:\CloudStore";
+            try
+            {
+                Directory.CreateDirectory(preferred);
+                string probe = Path.Combine(preferred, ".write_test");
+                File.WriteAllText(probe, "");
+                File.Delete(probe);
+                return preferred;
+            }
+            catch
+            {
+                string fallback = Path.Combine(globalDirectory, "CloudStoreApps");
+                Directory.CreateDirectory(fallback);
+                return fallback;
+            }
+        }
+
+        internal static void ConfigureCloudStore(string globalDirectory, string appDir, string binDir)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(binDir) || !Directory.Exists(binDir)) return;
+                string portableMarker = Path.Combine(binDir, ".portable");
+                if (!File.Exists(portableMarker)) File.WriteAllText(portableMarker, "");
+                string sevenZ = ConfigureSevenZipEnv(Path.Combine(globalDirectory, "7-Zip"));
+                string libraryRoot = GetCloudStoreLibraryPath(globalDirectory);
+                NativeMethods.BroadcastSettingChange("Environment");
+                SalsaLogger.Info("CloudStore adapted to C:\\ (library root: " + libraryRoot +
+                    (string.IsNullOrEmpty(sevenZ) ? "" : ", CLOUDSTORE_7Z=" + sevenZ) + ").");
+            }
+            catch (Exception ex)
+            {
+                SalsaLogger.Warn("CloudStore C:\\ setup skipped: " + ex.Message);
+            }
+        }
+
+        internal static string GetOpenShellDir(string globalDirectory)
+        {
+            return Path.Combine(globalDirectory, "SilentApps", "Open-Shell");
+        }
+
+        // Adapts GFN's Menu Settings.xml (I:\Apps\SalsaNOW\...) to Boosteroid's C:\ directory layout.
+        internal static string AdaptOpenShellMenuXmlContent(string xml, string openShellDir)
+        {
+            if (string.IsNullOrEmpty(xml)) return xml;
+            string iconsDir = Path.Combine(openShellDir, "icons") + "\\";
+            string result = System.Text.RegularExpressions.Regex.Replace(
+                xml,
+                @"I:\\Apps\\SalsaNOW\\SilentApps\\Open-Shell\\icons\\",
+                iconsDir,
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            result = System.Text.RegularExpressions.Regex.Replace(
+                result,
+                @"cmd\s+/c\s+start\s+""""\s+""I:\\Apps\\SalsaNOW\\SilentApps\\GfnOpenUrl\.exe""\s+",
+                "cmd /c start \"\" ",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            result = System.Text.RegularExpressions.Regex.Replace(
+                result,
+                @"""?I:\\Apps\\SalsaNOW\\SilentApps\\SalsaNOWSettings\.exe""?",
+                "cmd /c start ms-settings:",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            result = result.Replace("Item16.Label=SalsaNOW Settings", "Item16.Label=Windows Settings");
+            return result;
+        }
+
+        // Downloads and prepares portable Open-Shell in parallel with apps so the left Start button opens a real menu.
+        internal static async Task PrepareOpenShellAsync(string globalDirectory)
+        {
+            try
+            {
+                string openShellDir = GetOpenShellDir(globalDirectory);
+                string exePath = Path.Combine(openShellDir, "StartMenu.exe");
+                if (!File.Exists(exePath))
+                {
+                    SalsaLogger.Info("Installing Open-Shell (Start Menu)...");
+                    Directory.CreateDirectory(Path.GetDirectoryName(openShellDir));
+                    string zipPath = openShellDir + ".zip";
+                    try
+                    {
+                        if (Directory.Exists(openShellDir))
+                        {
+                            try { Directory.Delete(openShellDir, true); } catch { }
+                        }
+                        await NetUtils.DownloadFileAsync(OpenShellUrl, zipPath, 120000);
+                        VerifyDownloadedSize(zipPath, "Open-Shell");
+                        ZipFile.ExtractToDirectory(zipPath, openShellDir);
+                        if (!File.Exists(exePath))
+                            throw new FileNotFoundException("StartMenu.exe missing after Open-Shell extract.");
+                        NativeMethods.UnblockDirectory(openShellDir);
+                        SalsaLogger.Info("Installed Open-Shell.");
+                    }
+                    finally
+                    {
+                        if (File.Exists(zipPath))
+                        {
+                            try { File.Delete(zipPath); } catch { }
+                        }
+                    }
+                }
+
+                string xmlPath = Path.Combine(openShellDir, "Menu Settings.xml");
+                if (File.Exists(xmlPath))
+                {
+                    string raw = File.ReadAllText(xmlPath);
+                    string adapted = AdaptOpenShellMenuXmlContent(raw, openShellDir);
+                    if (!string.Equals(raw, adapted, StringComparison.Ordinal))
+                        File.WriteAllText(xmlPath, adapted);
+                }
+            }
+            catch (Exception ex)
+            {
+                SalsaLogger.Warn("Open-Shell prepare failed: " + NetUtils.DescribeError(ex));
+            }
+        }
+
+        // Imports adapted Menu Settings.xml (first run in VM session) and keeps StartMenu.exe attached to Explorer.
+        internal static bool EnsureOpenShellRunning(string globalDirectory)
+        {
+            lock (OpenShellLock)
+            {
+                try
+                {
+                    string openShellDir = GetOpenShellDir(globalDirectory);
+                    string exePath = Path.Combine(openShellDir, "StartMenu.exe");
+                    if (!File.Exists(exePath)) return false;
+
+                    bool settingsExist = false;
+                    try
+                    {
+                        using (var k = Registry.CurrentUser.OpenSubKey(@"Software\OpenShell\StartMenu\Settings", false))
+                            settingsExist = k != null && k.GetValue("MenuStyle") != null;
+                    }
+                    catch { }
+
+                    string xmlPath = Path.Combine(openShellDir, "Menu Settings.xml");
+                    if (!settingsExist && File.Exists(xmlPath))
+                    {
+                        try
+                        {
+                            using (var imp = Process.Start(new ProcessStartInfo(exePath, "-xml \"" + xmlPath + "\"")
+                            {
+                                WorkingDirectory = openShellDir,
+                                UseShellExecute = false,
+                                CreateNoWindow = true
+                            }))
+                            {
+                                imp?.WaitForExit(6000);
+                            }
+                        }
+                        catch (Exception ex) { SalsaLogger.Warn("Open-Shell XML import warning: " + ex.Message); }
+                    }
+
+                    if (Process.GetProcessesByName("StartMenu").Length == 0)
+                    {
+                        Process.Start(new ProcessStartInfo(exePath)
+                        {
+                            WorkingDirectory = openShellDir,
+                            UseShellExecute = false
+                        });
+                        SalsaLogger.Info("Open-Shell Start Menu started (left Windows Home button active).");
+                    }
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    SalsaLogger.Warn("Open-Shell start failed: " + ex.Message);
+                    return false;
+                }
+            }
+        }
+
+        internal static void StartOpenShellWatch(string globalDirectory, CancellationToken token)
+        {
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    while (!token.IsCancellationRequested)
+                    {
+                        await Task.Delay(10000, token);
+                        if (Process.GetProcessesByName("StartMenu").Length == 0)
+                            EnsureOpenShellRunning(globalDirectory);
+                    }
+                }
+                catch (TaskCanceledException) { }
+                catch { }
+            }, token);
         }
     }
 }

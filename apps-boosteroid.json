@@ -40,5 +40,12 @@
     "exeName": "peazip_portable-11.5.0.WIN64\\peazip.exe",
     "run": "false",
     "url": "https://github.com/peazip/PeaZip/releases/download/11.5.0/peazip_portable-11.5.0.WIN64.zip"
+  },
+  {
+    "name": "CloudStore",
+    "fileExtension": "zip",
+    "exeName": "CloudStore.exe",
+    "run": "false",
+    "url": "https://storage.zortos.me/salsanow/apps/CloudStore.zip"
   }
 ]
