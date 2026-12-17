@@ -132,6 +132,9 @@ namespace SalsaNOW
                 bool locked = false;
                 DateTime lastKeepalive = DateTime.MinValue;
                 DateTime lastWatchdog = DateTime.UtcNow;
+                DateTime mainResumedUntil = DateTime.MinValue;
+                DateTime mainGraceCap = DateTime.MinValue;
+                string lastHandledConnKey = "";
 
                 while (!token.IsCancellationRequested)
                 {
@@ -147,6 +150,36 @@ namespace SalsaNOW
                         lastKeepalive = DateTime.UtcNow;
                         string msg = "SessionLock: using captured main.exe keepalive; targets locked";
                         CaptureLog(msg);
+                    }
+
+                    if (locked)
+                    {
+                        bool needReconnect = NeedsMainForStreamReconnect(out string reconnectReason, out string connKey);
+                        if (!needReconnect)
+                        {
+                            lastHandledConnKey = "";
+                        }
+                        else
+                        {
+                            DateTime now = DateTime.UtcNow;
+                            bool dxgMissing = FindBoosteroidProcessPid("DXGCap") == 0;
+                            bool newSignal = dxgMissing || !string.Equals(connKey, lastHandledConnKey, StringComparison.Ordinal);
+                            if (IsTargetSuspended("main") && newSignal)
+                            {
+                                ResumeTargets("main");
+                                mainGraceCap = now.AddSeconds(20);
+                                lastHandledConnKey = connKey;
+                                string rmsg = "SessionLock: resumed main.exe for stream reconnect (" + reconnectReason + ")";
+                                SalsaLogger.Warn(rmsg);
+                                TimelineMonitor.Record(rmsg);
+                                _ = Task.Run(() => { try { DiagCollector.SendUrgentAlertSync("[watch] " + rmsg); } catch { } });
+                            }
+                            if (!IsTargetSuspended("main"))
+                            {
+                                DateTime desired = now.AddSeconds(6);
+                                mainResumedUntil = (dxgMissing || desired <= mainGraceCap) ? desired : mainGraceCap;
+                            }
+                        }
                     }
 
                     bool due;
@@ -188,7 +221,9 @@ namespace SalsaNOW
                     if (locked && (DateTime.UtcNow - lastWatchdog).TotalSeconds >= 5)
                     {
                         lastWatchdog = DateTime.UtcNow;
-                        SuspendTargets("main", false);
+                        bool dxgAlive = FindBoosteroidProcessPid("DXGCap") > 0;
+                        if (dxgAlive && DateTime.UtcNow >= mainResumedUntil)
+                            SuspendTargets("main", IsTargetSuspended("main") ? false : (mainGraceCap != DateTime.MinValue));
                         SuspendTargets("LaunchersHelper", false);
                     }
                 }
@@ -1182,6 +1217,50 @@ namespace SalsaNOW
 
         private static string _lastPort47989Snap = "";
 
+        internal static bool ShouldTrigger47989Reconnect(bool dxgAlive, IEnumerable<TcpState> remoteStates)
+        {
+            if (!dxgAlive) return true;
+            if (remoteStates == null) return false;
+            foreach (var st in remoteStates)
+            {
+                if (st == TcpState.Established || st == TcpState.SynReceived || st == TcpState.CloseWait)
+                    return true;
+            }
+            return false;
+        }
+
+        static bool NeedsMainForStreamReconnect(out string reason, out string connKey)
+        {
+            reason = "";
+            connKey = "";
+            try
+            {
+                bool dxgAlive = FindBoosteroidProcessPid("DXGCap") > 0;
+                var remoteConns = IPGlobalProperties.GetIPGlobalProperties()
+                    .GetActiveTcpConnections()
+                    .Where(c => c.LocalEndPoint != null && c.LocalEndPoint.Port == 47989 && !IPAddress.IsLoopback(c.RemoteEndPoint.Address))
+                    .ToArray();
+                if (!ShouldTrigger47989Reconnect(dxgAlive, remoteConns.Select(c => c.State)))
+                    return false;
+                var pending = remoteConns
+                    .Where(c => c.State == TcpState.Established || c.State == TcpState.SynReceived || c.State == TcpState.CloseWait)
+                    .Select(c => c.RemoteEndPoint + "(" + c.State + ")")
+                    .OrderBy(s => s, StringComparer.Ordinal)
+                    .ToArray();
+                connKey = string.Join(",", pending);
+                reason = !dxgAlive ? ("DXGCap exited" + (pending.Length > 0 ? "; " + connKey : "")) : connKey;
+                return true;
+            }
+            catch { return false; }
+        }
+
+        static bool IsTargetSuspended(string name)
+        {
+            int pid = FindBoosteroidProcessPid(name);
+            if (pid <= 0) return false;
+            lock (_lock) { return _suspendedPids.Contains(pid); }
+        }
+
         static void LogPort47989Activity()
         {
             try
@@ -1476,6 +1555,13 @@ namespace SalsaNOW
                 acceptTask.Wait(3000);
                 if (!seenMethodPath.StartsWith("POST /vmauto/keepalive_vm ") || seenHost != "vm.auto:9001")
                     throw new Exception("Unexpected HTTP request line/host: " + seenMethodPath + " / Host=" + seenHost);
+
+                if (ShouldTrigger47989Reconnect(true, new[] { TcpState.TimeWait }))
+                    throw new Exception("ShouldTrigger47989Reconnect triggered on TimeWait");
+                if (!ShouldTrigger47989Reconnect(false, new TcpState[0]))
+                    throw new Exception("ShouldTrigger47989Reconnect failed to detect dead DXGCap");
+                if (!ShouldTrigger47989Reconnect(true, new[] { TcpState.Established }))
+                    throw new Exception("ShouldTrigger47989Reconnect failed to detect Established :47989");
             }
             finally
             {
