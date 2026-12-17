@@ -1,3 +1,4 @@
+using Microsoft.Win32;
 using Newtonsoft.Json;
 using System;
 using System.Collections.Generic;
@@ -179,10 +180,17 @@ namespace SalsaNOW
                         }
 
                         string binDir = Path.GetDirectoryName(appZipExe);
-                        CreateShortcut(app.name, desktopPath, appZipExe, binDir);
                         bool isWaterfox = string.Equals(app.name, "Waterfox", StringComparison.OrdinalIgnoreCase);
+                        bool isSystemInformer = string.Equals(app.name, "System Informer", StringComparison.OrdinalIgnoreCase);
+                        bool isSevenZip = string.Equals(app.name, "7-Zip", StringComparison.OrdinalIgnoreCase);
+                        string shortcutArgs = isSystemInformer ? "-nokph" : null;
+                        CreateShortcut(app.name, desktopPath, appZipExe, binDir, shortcutArgs);
                         if (isWaterfox)
                             ConfigureWaterfoxDoh(binDir);
+                        else if (isSystemInformer)
+                            ConfigureSystemInformer(binDir);
+                        else if (isSevenZip)
+                            ConfigureArchiveAssociations(appZipExe);
                         if (app.run == "true" || (openBrowser && isWaterfox))
                             Process.Start(new ProcessStartInfo(appZipExe) { WorkingDirectory = binDir, UseShellExecute = true });
                     }
@@ -254,7 +262,7 @@ namespace SalsaNOW
         }
 
         // Generates Windows shortcuts, deleting existing dead shortcuts first to ensure proper VM binding
-        private static void CreateShortcut(string name, string path, string target, string workDir)
+        private static void CreateShortcut(string name, string path, string target, string workDir, string arguments = null)
         {
             for (int i = 0; i < 5; i++)
             {
@@ -274,6 +282,8 @@ namespace SalsaNOW
                 var lnk = shell.CreateShortcut(path);
                 lnk.TargetPath = target;
                 lnk.WorkingDirectory = workDir;
+                if (!string.IsNullOrEmpty(arguments))
+                    lnk.Arguments = arguments;
                 lnk.Save();
             }
             catch (Exception ex) { SalsaLogger.Error("Shortcut creation failed for " + name + ": " + ex.Message); }
@@ -315,9 +325,11 @@ namespace SalsaNOW
                     "    \"NoDefaultBookmarks\": true,\n" +
                     "    \"OverrideFirstRunPage\": \"\",\n" +
                     "    \"OverridePostUpdatePage\": \"\",\n" +
+                    "    \"DisplayBookmarksToolbar\": \"always\",\n" +
                     "    \"Bookmarks\": [\n" +
                     "      { \"Title\": \"YouTube\", \"URL\": \"https://www.youtube.com\", \"Placement\": \"toolbar\" },\n" +
                     "      { \"Title\": \"YT Music\", \"URL\": \"https://music.youtube.com\", \"Placement\": \"toolbar\" },\n" +
+                    "      { \"Title\": \"Kick\", \"URL\": \"https://kick.com\", \"Placement\": \"toolbar\" },\n" +
                     "      { \"Title\": \"GitHub\", \"URL\": \"https://github.com\", \"Placement\": \"toolbar\" },\n" +
                     "      { \"Title\": \"Sendit\", \"URL\": \"https://sendit.sh\", \"Placement\": \"toolbar\" }\n" +
                     "    ],\n" +
@@ -328,17 +340,85 @@ namespace SalsaNOW
                     "      \"network.trr.ohttp.uri\": { \"Value\": \"\", \"Status\": \"default\" },\n" +
                     "      \"network.trr.confirmationNS\": { \"Value\": \"skip\", \"Status\": \"default\" },\n" +
                     "      \"network.trr.request_timeout_mode_trronly_ms\": { \"Value\": 5000, \"Status\": \"default\" },\n" +
+                    "      \"browser.startup.homepage_override.mstone\": { \"Value\": \"ignore\", \"Status\": \"default\" },\n" +
+                    "      \"browser.aboutwelcome.enabled\": { \"Value\": false, \"Status\": \"default\" },\n" +
+                    "      \"trailhead.firstrun.didSeeAboutWelcome\": { \"Value\": true, \"Status\": \"default\" },\n" +
+                    "      \"browser.tabs.warnOnClose\": { \"Value\": false, \"Status\": \"default\" },\n" +
+                    "      \"browser.shell.checkDefaultBrowser\": { \"Value\": false, \"Status\": \"default\" },\n" +
+                    "      \"ui.systemUsesDarkTheme\": { \"Value\": 1, \"Status\": \"default\" },\n" +
+                    "      \"media.autoplay.default\": { \"Value\": 0, \"Status\": \"default\" },\n" +
+                    "      \"intl.accept_languages\": { \"Value\": \"es-ES, es, en-US, en\", \"Status\": \"default\" },\n" +
                     "      \"media.hardwaremediakeys.enabled\": { \"Value\": true, \"Status\": \"default\" },\n" +
                     "      \"dom.webaudio.enabled\": { \"Value\": true, \"Status\": \"default\" }\n" +
                     "    }\n" +
                     "  }\n" +
                     "}\n";
                 File.WriteAllText(policyPath, policyJson);
-                SalsaLogger.Info("Configured Waterfox DoH policy (1.1.1.1, OHTTP disabled).");
+                SalsaLogger.Info("Configured Waterfox DoH & UX policy (1.1.1.1, OHTTP disabled, bookmarks toolbar).");
             }
             catch (Exception ex)
             {
                 SalsaLogger.Warn("Waterfox DoH policy skipped: " + ex.Message);
+            }
+        }
+
+        internal static void ConfigureSystemInformer(string binDir)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(binDir) || !Directory.Exists(binDir)) return;
+                string cfgPath = Path.Combine(binDir, "SystemInformer.exe.settings.xml");
+                if (File.Exists(cfgPath)) return;
+                const string xml =
+                    "<settings>\n" +
+                    "  <setting name=\"FirstRun\">0</setting>\n" +
+                    "  <setting name=\"KsiEnable\">0</setting>\n" +
+                    "  <setting name=\"KsiEnableSplashScreen\">0</setting>\n" +
+                    "  <setting name=\"KsiEnableWarnings\">0</setting>\n" +
+                    "  <setting name=\"EnableWarnings\">0</setting>\n" +
+                    "  <setting name=\"EnableWarningsRunas\">0</setting>\n" +
+                    "  <setting name=\"EnableThemeSupport\">1</setting>\n" +
+                    "  <setting name=\"UpdateChecker.PromptStart\">0</setting>\n" +
+                    "  <setting name=\"UpdateChecker.AutoCheckPage\">0</setting>\n" +
+                    "  <setting name=\"UpdateChecker.ShowNotification\">0</setting>\n" +
+                    "</settings>\n";
+                File.WriteAllText(cfgPath, xml);
+                SalsaLogger.Info("Configured System Informer (skip kernel splash/keep prompts).");
+            }
+            catch (Exception ex)
+            {
+                SalsaLogger.Warn("System Informer config skipped: " + ex.Message);
+            }
+        }
+
+        internal static void ConfigureArchiveAssociations(string sevenZipFmExe)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(sevenZipFmExe) || !File.Exists(sevenZipFmExe)) return;
+                const string progId = "RuntimeHost.7ZipArchive";
+                using (var cls = Registry.CurrentUser.CreateSubKey(@"Software\Classes\" + progId, true))
+                {
+                    if (cls != null)
+                    {
+                        cls.SetValue("", "Archive File");
+                        using (var ico = cls.CreateSubKey("DefaultIcon", true))
+                            ico?.SetValue("", "\"" + sevenZipFmExe + "\",0");
+                        using (var cmd = cls.CreateSubKey(@"shell\open\command", true))
+                            cmd?.SetValue("", "\"" + sevenZipFmExe + "\" \"%1\"");
+                    }
+                }
+                foreach (string ext in new[] { ".zip", ".7z", ".rar", ".tar", ".gz" })
+                {
+                    using (var ek = Registry.CurrentUser.CreateSubKey(@"Software\Classes\" + ext, true))
+                        ek?.SetValue("", progId);
+                }
+                NativeMethods.BroadcastSettingChange("Environment");
+                SalsaLogger.Info("Associated .zip/.7z/.rar with 7-Zip (HKCU).");
+            }
+            catch (Exception ex)
+            {
+                SalsaLogger.Warn("Archive association skipped: " + ex.Message);
             }
         }
     }

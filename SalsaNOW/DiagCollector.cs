@@ -63,19 +63,20 @@ namespace SalsaNOW
             string explicitWebhookUrl = null)
         {
             string desktop = Environment.GetFolderPath(Environment.SpecialFolder.Desktop);
-            string diagDesktop = Path.Combine(desktop, "vm_diag.txt");
+            string toolsDir = Path.Combine(desktop, "Pruebas_RuntimeHost");
+            try { Directory.CreateDirectory(toolsDir); } catch { }
             string stageFile = "vm_diag_" + stageTag + ".txt";
             string diagStageData = Path.Combine(globalDirectory, stageFile);
+            string diagLatest = Path.Combine(globalDirectory, "vm_diag.txt");
 
             try { File.WriteAllText(diagStageData, text, Encoding.UTF8); } catch { }
-            try { File.WriteAllText(Path.Combine(globalDirectory, "vm_diag.txt"), text, Encoding.UTF8); } catch { }
-            try { File.WriteAllText(diagDesktop, text, Encoding.UTF8); } catch { }
+            try { File.WriteAllText(diagLatest, text, Encoding.UTF8); } catch { }
 
-            string batPath = Path.Combine(desktop, "Subir_Diag.bat");
+            string batPath = Path.Combine(toolsDir, "Subir_Diag.bat");
             string bat =
                 "@echo off\r\n" +
                 "echo Subiendo diagnostico...\r\n" +
-                "curl.exe -sS --upload-file \"%USERPROFILE%\\Desktop\\vm_diag.txt\" https://sendit.sh\r\n" +
+                "curl.exe -sS --upload-file \"" + diagLatest + "\" https://sendit.sh\r\n" +
                 "echo.\r\n" +
                 "pause\r\n";
             try { File.WriteAllText(batPath, bat, Encoding.ASCII); } catch { }
@@ -92,9 +93,7 @@ namespace SalsaNOW
                 string link = m.Success ? m.Value.Trim() : (resp ?? "").Trim();
                 if (!string.IsNullOrEmpty(link))
                 {
-                    string linkFile = Path.Combine(desktop, "DIAG_LINK.txt");
                     string entry = "[" + stageTag + "] " + link + Environment.NewLine;
-                    try { File.AppendAllText(linkFile, entry, Encoding.UTF8); } catch { }
                     try { File.AppendAllText(Path.Combine(globalDirectory, "DIAG_LINK.txt"), entry, Encoding.UTF8); } catch { }
                     SalsaLogger.Info("Diag uploaded (" + stageTag + ") -> " + link);
 

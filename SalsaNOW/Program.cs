@@ -438,8 +438,25 @@ namespace SalsaNOW
                     "@echo off\r\ncd /d \"%USERPROFILE%\\Desktop\"\r\nstart cmd.exe /k title RuntimeHost Shell\r\n", System.Text.Encoding.ASCII);
                 File.WriteAllText(Path.Combine(dir, "Abrir_TaskMgr.bat"),
                     "@echo off\r\nstart taskmgr.exe\r\n", System.Text.Encoding.ASCII);
+                File.WriteAllText(Path.Combine(dir, "Abrir_Panel_Control.bat"),
+                    "@echo off\r\nstart control.exe\r\n", System.Text.Encoding.ASCII);
+                File.WriteAllText(Path.Combine(dir, "Abrir_Apps_Windows.bat"),
+                    "@echo off\r\nstart explorer.exe shell:AppsFolder\r\n", System.Text.Encoding.ASCII);
                 File.WriteAllText(Path.Combine(dir, "Reparar_Barra_Y_DNS.bat"),
                     "@echo off\r\nschtasks.exe /run /tn \"CreateExplorerShellUnelevatedTask\" >nul 2>&1\r\nipconfig.exe /flushdns\r\n\"" + exeLoc + "\" --snapshot-now --keep-console\r\npause\r\n", System.Text.Encoding.ASCII);
+
+                // Quick desktop shortcut for Windows apps/settings when StartMenuExperienceHost is stripped from VM
+                try
+                {
+                    Type tWsh = Type.GetTypeFromProgID("WScript.Shell");
+                    dynamic shell = Activator.CreateInstance(tWsh);
+                    var lnk = shell.CreateShortcut(Path.Combine(desktop, "Aplicaciones y Panel.lnk"));
+                    lnk.TargetPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
+                    lnk.Arguments = "shell:AppsFolder";
+                    lnk.IconLocation = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), @"System32\shell32.dll") + ",21";
+                    lnk.Save();
+                }
+                catch { }
             }
             catch { }
         }
@@ -502,6 +519,30 @@ namespace SalsaNOW
                 var polJson = Newtonsoft.Json.Linq.JObject.Parse(File.ReadAllText(polFile));
                 if (polJson["policies"]?["DNSOverHTTPS"]?["Enabled"]?.ToObject<bool>() != true)
                     throw new Exception("Waterfox policies.json parse/DNS check failed");
+                if (polJson["policies"]?["DisplayBookmarksToolbar"]?.ToString() != "always")
+                    throw new Exception("Waterfox DisplayBookmarksToolbar policy missing");
+
+                string siDummy = Path.Combine(tempDir, "si_bin");
+                Directory.CreateDirectory(siDummy);
+                AppInstaller.ConfigureSystemInformer(siDummy);
+                string siXmlPath = Path.Combine(siDummy, "SystemInformer.exe.settings.xml");
+                string siXml = File.ReadAllText(siXmlPath);
+                if (!siXml.Contains("<setting name=\"KsiEnable\">0</setting>") || !siXml.Contains("<setting name=\"KsiEnableSplashScreen\">0</setting>"))
+                    throw new Exception("SystemInformer settings XML validation failed");
+                File.WriteAllText(siXmlPath, "<settings><setting name=\"Custom\">1</setting></settings>");
+                AppInstaller.ConfigureSystemInformer(siDummy);
+                if (!File.ReadAllText(siXmlPath).Contains("Custom"))
+                    throw new Exception("ConfigureSystemInformer overwrote existing user settings");
+
+                string wfProf = Path.Combine(tempDir, "wf_prof");
+                if (DataSync.ShouldIncludeSyncPath(wfProf, Path.Combine(wfProf, @"Profiles\abc\waterfox-blocker\easylist.txt"), false))
+                    throw new Exception("DataSync failed to exclude heavy waterfox-blocker cache");
+                if (DataSync.ShouldIncludeSyncPath(wfProf, Path.Combine(wfProf, @"Profiles\abc\cookies.sqlite-wal"), true))
+                    throw new Exception("DataSync signature should ignore volatile -wal files");
+                if (!DataSync.ShouldIncludeSyncPath(wfProf, Path.Combine(wfProf, @"Profiles\abc\cookies.sqlite-wal"), false))
+                    throw new Exception("DataSync copy must include cookies.sqlite-wal");
+                if (!DataSync.ShouldIncludeSyncPath(wfProf, Path.Combine(wfProf, @"Profiles\abc\prefs.js"), false))
+                    throw new Exception("DataSync failed to include browser prefs.js");
 
                 string exeLoc = Assembly.GetExecutingAssembly().Location ?? "";
                 string rep = DiagCollector.BuildReport(tempDir, exeLoc, 0, "pre", "--self-test");

@@ -29,7 +29,9 @@ namespace SalsaNOW
             "cache2", "startupCache", "thumbnails", "crashes", "minidumps",
             "saved-telemetry-pings", "sessionstore-backups", "shader-cache",
             "gpucache", "dawncache", "code cache", "cache", "jumpListCache",
-            "safebrowsing", "datareporting"
+            "safebrowsing", "datareporting", "waterfox-blocker", "gmp-gmpopenh264",
+            "storage", "security_state", "bookmarkbackups", "weave",
+            "OfflineCache", "browser-extension-data"
         };
 
         private static readonly HashSet<string> ExcludedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -244,6 +246,8 @@ namespace SalsaNOW
                 CopyOverwrite(Path.Combine(tempDir, "Documents"), docs);
                 CopyOverwrite(Path.Combine(tempDir, "SavedGames"), savedGames);
                 CopyOverwrite(Path.Combine(tempDir, "SteamUserdata"), Path.Combine(steamRoot, "userdata", acct));
+                if (!string.IsNullOrEmpty(globalDirectory))
+                    CopyOverwrite(Path.Combine(tempDir, "RuntimeDataConfig"), globalDirectory);
 
                 string gameDir = "";
                 try { if (!string.IsNullOrEmpty(exeLoc)) gameDir = Path.GetDirectoryName(exeLoc); } catch { }
@@ -273,11 +277,11 @@ namespace SalsaNOW
         {
             _ = Task.Run(async () =>
             {
-                int delayMs = 10000;
+                int delayMs = 25000;
                 while (!token.IsCancellationRequested)
                 {
                     try { await Task.Delay(delayMs, token).ConfigureAwait(false); } catch { break; }
-                    delayMs = 30000;
+                    delayMs = 120000;
                     try { await UploadNowAsync(globalDirectory, exeLoc, token, 180000).ConfigureAwait(false); } catch { }
                 }
             }, token);
@@ -295,7 +299,7 @@ namespace SalsaNOW
                 string acct = GetSteamAccountId();
                 if (string.IsNullOrEmpty(acct)) return;
 
-                string sig = ComputeSignature(exeLoc, acct);
+                string sig = ComputeSignature(globalDirectory, exeLoc, acct);
                 if (sig == _lastSignature) return;
 
                 Directory.CreateDirectory(staging);
@@ -309,6 +313,21 @@ namespace SalsaNOW
 
                 CopyShared(Path.Combine(roaming, "Waterfox"), Path.Combine(staging, "Roaming", "Waterfox"));
                 CopyShared(Path.Combine(local, "Waterfox"), Path.Combine(staging, "Local", "Waterfox"));
+                CopyShared(Path.Combine(roaming, "Notepad++"), Path.Combine(staging, "Roaming", "Notepad++"));
+                if (!string.IsNullOrEmpty(globalDirectory))
+                {
+                    string siCfg = Path.Combine(globalDirectory, @"System Informer\amd64\SystemInformer.exe.settings.xml");
+                    if (File.Exists(siCfg))
+                    {
+                        try
+                        {
+                            string dstSi = Path.Combine(staging, @"RuntimeDataConfig\System Informer\amd64\SystemInformer.exe.settings.xml");
+                            Directory.CreateDirectory(Path.GetDirectoryName(dstSi));
+                            CopyFileShared(siCfg, dstSi);
+                        }
+                        catch { }
+                    }
+                }
 
                 if (!string.IsNullOrEmpty(gameName))
                 {
@@ -386,7 +405,7 @@ namespace SalsaNOW
             }
         }
 
-        static string ComputeSignature(string exeLoc, string acct)
+        static string ComputeSignature(string globalDirectory, string exeLoc, string acct)
         {
             var sb = new StringBuilder();
             string roaming = GetRoaming();
@@ -399,6 +418,20 @@ namespace SalsaNOW
 
             AppendFolderSignature(sb, Path.Combine(roaming, "Waterfox"));
             AppendFolderSignature(sb, Path.Combine(local, "Waterfox"));
+            AppendFolderSignature(sb, Path.Combine(roaming, "Notepad++"));
+            if (!string.IsNullOrEmpty(globalDirectory))
+            {
+                string siCfg = Path.Combine(globalDirectory, @"System Informer\amd64\SystemInformer.exe.settings.xml");
+                if (File.Exists(siCfg))
+                {
+                    try
+                    {
+                        var fi = new FileInfo(siCfg);
+                        sb.Append(siCfg).Append('|').Append(fi.LastWriteTimeUtc.Ticks).Append('|').Append(fi.Length).Append(';');
+                    }
+                    catch { }
+                }
+            }
             if (!string.IsNullOrEmpty(gameName))
             {
                 AppendFolderSignature(sb, Path.Combine(roaming, gameName));
@@ -410,6 +443,20 @@ namespace SalsaNOW
             if (appId > 0)
                 AppendFolderSignature(sb, Path.Combine(steamRoot, "userdata", acct, appId.ToString()));
             return sb.ToString();
+        }
+
+        internal static bool ShouldIncludeSyncPath(string rootDir, string fullPath, bool forSignature)
+        {
+            string name = Path.GetFileName(fullPath);
+            if (string.IsNullOrEmpty(name) || ExcludedFiles.Contains(name)) return false;
+            string low = name.ToLowerInvariant();
+            if (forSignature && (low.EndsWith("-wal") || low.EndsWith("-shm") || low.EndsWith(".tmp")))
+                return false;
+            string rel = fullPath.Substring(rootDir.Length).TrimStart('\\', '/');
+            string relDir = Path.GetDirectoryName(rel) ?? "";
+            if (!string.IsNullOrEmpty(relDir) && relDir.Split('\\', '/').Any(part => ExcludedDirs.Contains(part)))
+                return false;
+            return true;
         }
 
         static void AppendFolderSignature(StringBuilder sb, string dir)
@@ -424,10 +471,9 @@ namespace SalsaNOW
                 {
                     try
                     {
-                        string name = Path.GetFileName(f);
-                        if (ExcludedFiles.Contains(name)) continue;
+                        if (!ShouldIncludeSyncPath(dir, f, forSignature: true)) continue;
                         var fi = new FileInfo(f);
-                        if (fi.Length > 50L * 1024 * 1024) continue;
+                        if (fi.Length > 25L * 1024 * 1024) continue;
                         if (fi.LastWriteTimeUtc.Ticks > maxTicks) maxTicks = fi.LastWriteTimeUtc.Ticks;
                         total += fi.Length;
                         count++;
@@ -447,22 +493,18 @@ namespace SalsaNOW
                 Directory.CreateDirectory(dst);
                 foreach (string dir in Directory.EnumerateDirectories(src, "*", SearchOption.AllDirectories))
                 {
-                    string name = Path.GetFileName(dir);
-                    if (ExcludedDirs.Contains(name)) continue;
                     string rel = dir.Substring(src.Length).TrimStart('\\', '/');
+                    if (rel.Split('\\', '/').Any(part => ExcludedDirs.Contains(part))) continue;
                     Directory.CreateDirectory(Path.Combine(dst, rel));
                 }
                 foreach (string f in Directory.EnumerateFiles(src, "*", SearchOption.AllDirectories))
                 {
-                    string name = Path.GetFileName(f);
-                    if (ExcludedFiles.Contains(name)) continue;
+                    if (!ShouldIncludeSyncPath(src, f, forSignature: false)) continue;
                     string rel = f.Substring(src.Length).TrimStart('\\', '/');
-                    string relDir = Path.GetDirectoryName(rel) ?? "";
-                    if (relDir.Split('\\', '/').Any(part => ExcludedDirs.Contains(part))) continue;
                     try
                     {
                         var fi = new FileInfo(f);
-                        if (fi.Length > 50L * 1024 * 1024) continue;
+                        if (fi.Length > 25L * 1024 * 1024) continue;
                         string outPath = Path.Combine(dst, rel);
                         Directory.CreateDirectory(Path.GetDirectoryName(outPath));
                         CopyFileShared(f, outPath);

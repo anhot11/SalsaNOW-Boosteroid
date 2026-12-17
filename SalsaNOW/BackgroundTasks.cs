@@ -550,6 +550,8 @@ namespace SalsaNOW
                         (string.IsNullOrEmpty(patchLog) ? "" : " + StuckRects3=" + patchLog) +
                         (deniedUx.Count > 0 ? " [partial skipped: " + string.Join(", ", deniedUx) + "]" : ""));
 
+                    EnsureStartMenuStatus();
+
                     if (token.IsCancellationRequested) return;
 
                     string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
@@ -814,6 +816,29 @@ namespace SalsaNOW
             catch { }
             if (removed > 0) SalsaLogger.Info("Cleaned " + removed + " stale temp/diag file(s) from RuntimeData.");
             return removed;
+        }
+
+        static void EnsureStartMenuStatus()
+        {
+            try
+            {
+                string sysApps = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "SystemApps");
+                string manifest = Directory.Exists(sysApps)
+                    ? Directory.GetDirectories(sysApps, "Microsoft.Windows.StartMenuExperienceHost_*")
+                        .Select(d => Path.Combine(d, "AppxManifest.xml"))
+                        .FirstOrDefault(File.Exists)
+                    : null;
+                if (!string.IsNullOrEmpty(manifest))
+                {
+                    RunHidden("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -Command \"Add-AppxPackage -DisableDevelopmentMode -Register '" + manifest.Replace("'", "''") + "'\"");
+                    SalsaLogger.Info("Re-registered StartMenuExperienceHost AppX manifest.");
+                }
+                else
+                {
+                    SalsaLogger.Info("StartMenuExperienceHost absent from VM image; created desktop/tools shortcuts as Start replacement.");
+                }
+            }
+            catch { }
         }
 
         static void TrySetHkcuDwords(string subKey, System.Collections.Generic.List<string> failedNames, params System.Collections.Generic.KeyValuePair<string, int>[] entries)
