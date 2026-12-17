@@ -516,6 +516,16 @@ namespace SalsaNOW
                     throw new Exception("IsInternalDnsHost check failed");
                 if (!NetUtils.DnsPatternMatches("*.waterfox.com", "cdn.waterfox.com") || NetUtils.DnsPatternMatches("github.com", "evilgithub.com"))
                     throw new Exception("DnsPatternMatches check failed");
+                byte[] aaaaQuery = new byte[] {
+                    0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                    11, (byte)'h',(byte)'u',(byte)'g',(byte)'g',(byte)'i',(byte)'n',(byte)'g',(byte)'f',(byte)'a',(byte)'c',(byte)'e',
+                    2, (byte)'c',(byte)'o', 0x00, 0x00, 28, 0x00, 0x01
+                };
+                if (NetUtils.ExtractDnsQType(aaaaQuery) != 28)
+                    throw new Exception("ExtractDnsQType AAAA failed");
+                byte[] nodata = NetUtils.BuildEmptyDnsNoErrorReply(aaaaQuery);
+                if (nodata == null || nodata.Length != aaaaQuery.Length || (nodata[3] & 0x0F) != 0 || nodata[7] != 0)
+                    throw new Exception("BuildEmptyDnsNoErrorReply AAAA failed");
 
                 string tb = NativeMethods.GetTaskbarSummary();
                 if (string.IsNullOrEmpty(tb)) throw new Exception("GetTaskbarSummary empty");

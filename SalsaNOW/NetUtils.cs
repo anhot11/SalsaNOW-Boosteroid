@@ -641,6 +641,59 @@ namespace SalsaNOW
             return off;
         }
 
+        private static readonly Lazy<bool> HasGlobalIpv6 = new Lazy<bool>(DetectGlobalIpv6);
+
+        private static bool DetectGlobalIpv6()
+        {
+            try
+            {
+                if (!Socket.OSSupportsIPv6) return false;
+                foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                    foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+                    {
+                        var ip = ua.Address;
+                        if (ip.AddressFamily == AddressFamily.InterNetworkV6 &&
+                            !IPAddress.IsLoopback(ip) &&
+                            !ip.IsIPv6LinkLocal &&
+                            !ip.IsIPv6SiteLocal &&
+                            !ip.IsIPv6Multicast)
+                            return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        internal static int ExtractDnsQType(byte[] query)
+        {
+            if (query == null || query.Length < 17) return 0;
+            int qdCount = (query[4] << 8) | query[5];
+            if (qdCount < 1) return 0;
+            int pos = SkipDnsName(query, 12);
+            if (pos < 0 || pos + 4 > query.Length) return 0;
+            return (query[pos] << 8) | query[pos + 1];
+        }
+
+        internal static byte[] BuildEmptyDnsNoErrorReply(byte[] query)
+        {
+            if (query == null || query.Length < 17) return null;
+            int pos = SkipDnsName(query, 12);
+            if (pos < 0 || pos + 4 > query.Length) return null;
+            int qEnd = pos + 4;
+            byte[] reply = new byte[qEnd];
+            reply[0] = query[0];
+            reply[1] = query[1];
+            reply[2] = (byte)(0x80 | (query[2] & 0x01));
+            reply[3] = 0x80; // RA=1, RCODE=0 (NOERROR)
+            reply[4] = 0x00;
+            reply[5] = 0x01; // QDCOUNT=1
+            Buffer.BlockCopy(query, 12, reply, 12, qEnd - 12);
+            return reply;
+        }
+
         internal static string ExtractDnsQName(byte[] query)
         {
             if (query == null || query.Length <= 12) return "";
@@ -791,6 +844,12 @@ namespace SalsaNOW
             {
                 byte[] internalReply = await ForwardDnsUdpRawAsync(query).ConfigureAwait(false);
                 if (internalReply != null) return internalReply;
+            }
+            else if (!HasGlobalIpv6.Value && ExtractDnsQType(query) == 28)
+            {
+                // Avoid returning AAAA IPv6 records on IPv4-only VMs so Electron/Node apps (e.g. LM Studio) don't stall on IPv6.
+                byte[] nodata = BuildEmptyDnsNoErrorReply(query);
+                if (nodata != null) return nodata;
             }
 
             string key = Convert.ToBase64String(query, 2, query.Length - 2);
