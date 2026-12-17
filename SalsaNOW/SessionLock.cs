@@ -151,13 +151,14 @@ namespace SalsaNOW
 
                     bool due;
                     if (_workingVariant == null && !capturedNow)
-                        due = (DateTime.UtcNow - lastKeepalive).TotalSeconds >= 30;
+                        due = (DateTime.UtcNow - lastKeepalive).TotalSeconds >= 20;
                     else
-                        due = (DateTime.UtcNow - lastKeepalive).TotalSeconds >= 60;
+                        due = (DateTime.UtcNow - lastKeepalive).TotalSeconds >= 25;
 
                     if (due)
                     {
                         lastKeepalive = DateTime.UtcNow;
+                        LogPort47989Activity();
                         bool ok = await KeepaliveAsync(token).ConfigureAwait(false);
                         if (ok)
                         {
@@ -1137,6 +1138,7 @@ namespace SalsaNOW
                 string fail = "SessionLock keepalive FAILED [" + _workingVariant.Name + "] -> HTTP " + code + " " + Truncate(body, 200);
                 SalsaLogger.Warn(fail);
                 TimelineMonitor.Record(fail);
+                _ = Task.Run(() => { try { DiagCollector.SendUrgentAlertSync("[keepalive-fail] " + fail); } catch { } });
                 _workingVariant = null;
                 return false;
             }
@@ -1176,6 +1178,34 @@ namespace SalsaNOW
             SalsaLogger.Warn(failAll);
             TimelineMonitor.Record(failAll);
             return false;
+        }
+
+        private static string _lastPort47989Snap = "";
+
+        static void LogPort47989Activity()
+        {
+            try
+            {
+                var conns = IPGlobalProperties.GetIPGlobalProperties()
+                    .GetActiveTcpConnections()
+                    .Where(c => c.LocalEndPoint != null && c.LocalEndPoint.Port == 47989 && !IPAddress.IsLoopback(c.RemoteEndPoint.Address))
+                    .Select(c => c.RemoteEndPoint + "(" + c.State + ")")
+                    .ToArray();
+                string snap = conns.Length == 0 ? "" : string.Join(", ", conns);
+                if (!string.IsNullOrEmpty(snap) && !string.Equals(snap, _lastPort47989Snap, StringComparison.Ordinal))
+                {
+                    _lastPort47989Snap = snap;
+                    string msg = "SessionLock: active remote TCP on :47989 -> " + snap;
+                    SalsaLogger.Warn(msg);
+                    TimelineMonitor.Record(msg);
+                    _ = Task.Run(() => { try { DiagCollector.SendUrgentAlertSync("[watch] " + msg); } catch { } });
+                }
+                else if (string.IsNullOrEmpty(snap))
+                {
+                    _lastPort47989Snap = "";
+                }
+            }
+            catch { }
         }
 
         static void SuspendTargets(string name, bool log)

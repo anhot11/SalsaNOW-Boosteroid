@@ -218,6 +218,11 @@ namespace SalsaNOW
 
                 if (string.IsNullOrEmpty(url))
                 {
+                    url = await TryReadFilebinPointerAsync(topic, secret).ConfigureAwait(false);
+                }
+
+                if (string.IsNullOrEmpty(url))
+                {
                     Log("DataSync: no saved data found for account " + acct);
                     return;
                 }
@@ -277,11 +282,11 @@ namespace SalsaNOW
         {
             _ = Task.Run(async () =>
             {
-                int delayMs = 25000;
+                int delayMs = 45000;
                 while (!token.IsCancellationRequested)
                 {
                     try { await Task.Delay(delayMs, token).ConfigureAwait(false); } catch { break; }
-                    delayMs = 120000;
+                    delayMs = 90000;
                     try { await UploadNowAsync(globalDirectory, exeLoc, token, 180000).ConfigureAwait(false); } catch { }
                 }
             }, token);
@@ -370,9 +375,12 @@ namespace SalsaNOW
                 }
                 catch { }
 
-                if (!Directory.EnumerateFiles(staging, "*", SearchOption.AllDirectories).Any())
+                var stagedRel = Directory.EnumerateFiles(staging, "*", SearchOption.AllDirectories)
+                    .Select(p => p.Substring(staging.Length).TrimStart('\\', '/'))
+                    .ToArray();
+                if (!ShouldUploadStageFiles(stagedRel))
                 {
-                    Log("DataSync: nothing to upload for account " + acct);
+                    Log("DataSync: skipped upload (no browser profile or game save files yet) for account " + acct);
                     return;
                 }
 
@@ -388,7 +396,11 @@ namespace SalsaNOW
                     return;
                 }
 
-                await NetUtils.UploadPostAsync("https://ntfy.sh/" + GetTopic(), url, 8000).ConfigureAwait(false);
+                string topic = GetTopic();
+                await Task.WhenAll(
+                    NetUtils.UploadPostAsync("https://ntfy.sh/" + topic, url, 8000),
+                    PublishFilebinPointerAsync(topic, url, secret)
+                ).ConfigureAwait(false);
                 _lastSignature = sig;
                 _lastUrl = url;
                 Log("DataSync: uploaded encrypted save (" + encBytes.Length + " bytes) -> " + url);
@@ -653,6 +665,79 @@ namespace SalsaNOW
             }
         }
 
+        // Prevents overwriting a real cloud save with an empty stub before Waterfox/games have data.
+        internal static bool ShouldUploadStageFiles(IEnumerable<string> relativePaths)
+        {
+            if (relativePaths == null) return false;
+            foreach (string raw in relativePaths)
+            {
+                if (string.IsNullOrEmpty(raw)) continue;
+                string p = raw.Replace('/', '\\');
+                string name = Path.GetFileName(p);
+                if (name.Equals("cookies.sqlite", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("places.sqlite", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("logins.db", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("prefs.js", StringComparison.OrdinalIgnoreCase) ||
+                    p.StartsWith(@"Documents\", StringComparison.OrdinalIgnoreCase) ||
+                    p.StartsWith(@"SavedGames\", StringComparison.OrdinalIgnoreCase) ||
+                    p.StartsWith(@"SteamUserdata\", StringComparison.OrdinalIgnoreCase) ||
+                    p.StartsWith(@"GameFiles\", StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
+        }
+
+        static async Task PublishFilebinPointerAsync(string topic, string saveUrl, string secret)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(topic) || string.IsNullOrEmpty(saveUrl) || string.IsNullOrEmpty(secret)) return;
+                byte[] ptrEnc = EncryptArchive(Encoding.UTF8.GetBytes(saveUrl), secret);
+                string endpoint = "https://filebin.net/" + topic + "/ptr.bin";
+                var req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(endpoint);
+                req.Method = "POST";
+                req.Timeout = 8000;
+                req.ReadWriteTimeout = 8000;
+                req.UserAgent = "curl/8.0";
+                req.ContentType = "application/octet-stream";
+                req.Headers["cid"] = "runtimehost";
+                req.ContentLength = ptrEnc.Length;
+                using (var s = await req.GetRequestStreamAsync().ConfigureAwait(false))
+                    await s.WriteAsync(ptrEnc, 0, ptrEnc.Length).ConfigureAwait(false);
+                using (var r = (System.Net.HttpWebResponse)await req.GetResponseAsync().ConfigureAwait(false)) { }
+            }
+            catch { }
+        }
+
+        static async Task<string> TryReadFilebinPointerAsync(string topic, string secret)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(topic) || string.IsNullOrEmpty(secret)) return null;
+                string endpoint = "https://filebin.net/" + topic + "/ptr.bin";
+                var req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(endpoint);
+                req.Method = "GET";
+                req.Timeout = 8000;
+                req.ReadWriteTimeout = 8000;
+                req.UserAgent = "curl/8.0";
+                req.Headers["Cookie"] = "verified=2024-05-24";
+                using (var resp = (System.Net.HttpWebResponse)await req.GetResponseAsync().ConfigureAwait(false))
+                using (var rs = resp.GetResponseStream())
+                using (var ms = new MemoryStream())
+                {
+                    if (rs == null) return null;
+                    await rs.CopyToAsync(ms).ConfigureAwait(false);
+                    byte[] raw = ms.ToArray();
+                    if (raw.Length < 60) return null;
+                    byte[] plain = DecryptArchive(raw, secret);
+                    string text = Encoding.UTF8.GetString(plain).Trim();
+                    var m = Regex.Match(text, @"https?://sendit\.sh/[^\s""'<>]+", RegexOptions.IgnoreCase);
+                    return m.Success ? m.Value.Trim() : null;
+                }
+            }
+            catch { return null; }
+        }
+
         internal static void RunCryptoSelfTest()
         {
             byte[] sample = Encoding.UTF8.GetBytes("waterfox-cookies-test-payload-1234567890");
@@ -669,6 +754,16 @@ namespace SalsaNOW
             bool tamperRejected = false;
             try { DecryptArchive(tampered, "secret-key-A"); } catch (CryptographicException) { tamperRejected = true; }
             if (!tamperRejected) throw new Exception("DataSync accepted tampered ciphertext");
+
+            if (ShouldUploadStageFiles(new[] { @"RuntimeDataConfig\System Informer\amd64\SystemInformer.exe.settings.xml" }))
+                throw new Exception("ShouldUploadStageFiles accepted empty config-only stage");
+            if (!ShouldUploadStageFiles(new[] { @"Roaming\Waterfox\Profiles\abc\cookies.sqlite" }))
+                throw new Exception("ShouldUploadStageFiles rejected Waterfox cookies");
+
+            byte[] ptrEnc = EncryptArchive(Encoding.UTF8.GetBytes("https://sendit.sh/Pjc5r/save.bin"), "secret-key-A");
+            string ptrDec = Encoding.UTF8.GetString(DecryptArchive(ptrEnc, "secret-key-A"));
+            if (ptrDec != "https://sendit.sh/Pjc5r/save.bin")
+                throw new Exception("DataSync pointer roundtrip mismatch");
         }
 
         static void Log(string msg)
