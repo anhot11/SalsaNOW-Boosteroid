@@ -22,7 +22,7 @@ namespace SalsaNOW
         private static readonly string[] RemoteAppUrls = new string[0];
 
         // Parallel installation of user-defined apps from local/embedded (or optional remote) JSON sources
-        public static async Task AppsInstallAsync(string globalDirectory, string customAppsJsonPath, bool useRemoteApps = false, bool openBrowser = false)
+        public static async Task AppsInstallAsync(string globalDirectory, string customAppsJsonPath, bool useRemoteApps = false, bool openBrowser = false, CancellationToken cancelToken = default)
         {
             List<Apps> apps = new List<Apps>();
             string loadedFrom = null;
@@ -108,6 +108,7 @@ namespace SalsaNOW
             {
                 try
                 {
+                    cancelToken.ThrowIfCancellationRequested();
                     string appDir = Path.Combine(globalDirectory, app.name);
                     string appExePath = Path.Combine(globalDirectory, app.exeName);
                     string appZipExe = Path.Combine(appDir, app.exeName);
@@ -122,22 +123,32 @@ namespace SalsaNOW
                         {
                             SalsaLogger.Info("Downloading " + app.name + "...");
                             string tmp = appExePath + ".download";
-                            await NetUtils.DownloadFileAsync(app.url, tmp, 120000, 3, CancellationToken.None, (read, total) =>
+                            try
                             {
-                                if (ConsoleUi.IsActive)
-                                    ConsoleUi.ReportDownloadBytes("Descargando " + app.name, read, total);
-                            });
-                            VerifyDownloadedSize(tmp, app.name);
-                            if (File.Exists(appExePath)) File.Delete(appExePath);
-                            File.Move(tmp, appExePath);
-                            NativeMethods.RemoveZoneIdentifier(appExePath);
-                            SalsaLogger.Info("Downloaded " + app.name + ".");
+                                await NetUtils.DownloadFileAsync(app.url, tmp, 120000, 3, cancelToken, (read, total) =>
+                                {
+                                    if (ConsoleUi.IsActive)
+                                        ConsoleUi.ReportDownloadBytes("Descargando " + app.name, read, total);
+                                });
+                                cancelToken.ThrowIfCancellationRequested();
+                                VerifyDownloadedSize(tmp, app.name);
+                                if (File.Exists(appExePath)) File.Delete(appExePath);
+                                File.Move(tmp, appExePath);
+                                NativeMethods.RemoveZoneIdentifier(appExePath);
+                                SalsaLogger.Info("Downloaded " + app.name + ".");
+                            }
+                            catch (OperationCanceledException)
+                            {
+                                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                                throw;
+                            }
                         }
                         else
                         {
                             SalsaLogger.Info(app.name + " already exists. Skipping download.");
                         }
 
+                        cancelToken.ThrowIfCancellationRequested();
                         CreateAppShortcuts(app.name, appExePath, globalDirectory);
                         if (app.run == "true") Process.Start(appExePath);
                     }
@@ -156,11 +167,12 @@ namespace SalsaNOW
                             string archPath = appDir + ext;
                             try
                             {
-                                await NetUtils.DownloadFileAsync(app.url, archPath, 180000, 3, CancellationToken.None, (read, total) =>
+                                await NetUtils.DownloadFileAsync(app.url, archPath, 180000, 3, cancelToken, (read, total) =>
                                 {
                                     if (ConsoleUi.IsActive && (string.Equals(app.name, "Waterfox", StringComparison.OrdinalIgnoreCase) || total > 5 * 1024 * 1024))
                                         ConsoleUi.ReportDownloadBytes("Descargando " + app.name, read, total);
                                 });
+                                cancelToken.ThrowIfCancellationRequested();
                                 VerifyDownloadedSize(archPath, app.name);
                                 if (ConsoleUi.IsActive)
                                     ConsoleUi.SetActiveProgress(null, "Extrayendo " + app.name + "...", null);
@@ -170,7 +182,8 @@ namespace SalsaNOW
                                 }
                                 else
                                 {
-                                    string sevenZr = await EnsureSevenZrAsync(globalDirectory);
+                                    string sevenZr = await EnsureSevenZrAsync(globalDirectory, cancelToken);
+                                    cancelToken.ThrowIfCancellationRequested();
                                     ExtractWithSevenZr(sevenZr, archPath, appDir);
                                 }
                             }
@@ -181,6 +194,7 @@ namespace SalsaNOW
                                     try { File.Delete(archPath); } catch { }
                                 }
                             }
+                            cancelToken.ThrowIfCancellationRequested();
                             if (!File.Exists(appZipExe))
                                 throw new FileNotFoundException("Expected executable not found after extract: " + appZipExe);
                             NativeMethods.UnblockDirectory(appDir);
@@ -191,6 +205,7 @@ namespace SalsaNOW
                             SalsaLogger.Info(app.name + " already exists. Skipping download.");
                         }
 
+                        cancelToken.ThrowIfCancellationRequested();
                         string binDir = Path.GetDirectoryName(appZipExe);
                         bool isWaterfox = string.Equals(app.name, "Waterfox", StringComparison.OrdinalIgnoreCase);
                         bool isSystemInformer = string.Equals(app.name, "System Informer", StringComparison.OrdinalIgnoreCase);
@@ -201,7 +216,7 @@ namespace SalsaNOW
                         if (isWaterfox)
                         {
                             ConfigureWaterfoxDoh(binDir);
-                            await InstallWaterfoxUBlockAsync(binDir);
+                            await InstallWaterfoxUBlockAsync(binDir, cancelToken);
                         }
                         else if (isSystemInformer)
                             ConfigureSystemInformer(binDir);
@@ -209,15 +224,19 @@ namespace SalsaNOW
                             ConfigureArchiveAssociations(appZipExe);
                         else if (isCloudStore)
                             ConfigureCloudStore(globalDirectory, appDir, binDir);
-                        if (app.run == "true" || (openBrowser && isWaterfox))
+                        if (!cancelToken.IsCancellationRequested && (app.run == "true" || (openBrowser && isWaterfox)))
                             Process.Start(new ProcessStartInfo(appZipExe) { WorkingDirectory = binDir, UseShellExecute = true });
                     }
+                }
+                catch (OperationCanceledException)
+                {
+                    SalsaLogger.Info(app.name + " omitted (clean mode [DEL]).");
                 }
                 catch (Exception ex) { SalsaLogger.Error(app.name + " install failed: " + NetUtils.DescribeError(ex)); }
                 finally
                 {
                     int done = Interlocked.Increment(ref completedCount);
-                    if (ConsoleUi.IsActive)
+                    if (ConsoleUi.IsActive && !cancelToken.IsCancellationRequested)
                         ConsoleUi.UpdateStep("apps", UiStepState.Active, detail: string.Format("{0}/{1} completadas ({2})", done, totalCount, app.name));
                 }
             })).ToList();
@@ -234,20 +253,30 @@ namespace SalsaNOW
                 throw new InvalidDataException("Downloaded payload too small (" + len + " bytes) for " + label + " - likely HTML error page.");
         }
 
-        private static async Task<string> EnsureSevenZrAsync(string globalDirectory)
+        private static async Task<string> EnsureSevenZrAsync(string globalDirectory, CancellationToken cancelToken = default)
         {
             string sevenZr = Path.Combine(globalDirectory, "7zr.exe");
-            await SevenZrLock.WaitAsync().ConfigureAwait(false);
+            await SevenZrLock.WaitAsync(cancelToken).ConfigureAwait(false);
             try
             {
+                cancelToken.ThrowIfCancellationRequested();
                 if (!File.Exists(sevenZr) || new FileInfo(sevenZr).Length < 100000)
                 {
                     Directory.CreateDirectory(globalDirectory);
                     string tmp = sevenZr + ".download";
                     SalsaLogger.Info("Downloading 7zr extractor...");
-                    await NetUtils.DownloadFileAsync(SevenZrUrl, tmp, 60000).ConfigureAwait(false);
-                    if (File.Exists(sevenZr)) File.Delete(sevenZr);
-                    File.Move(tmp, sevenZr);
+                    try
+                    {
+                        await NetUtils.DownloadFileAsync(SevenZrUrl, tmp, 60000, 3, cancelToken).ConfigureAwait(false);
+                        cancelToken.ThrowIfCancellationRequested();
+                        if (File.Exists(sevenZr)) File.Delete(sevenZr);
+                        File.Move(tmp, sevenZr);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                        throw;
+                    }
                 }
                 return sevenZr;
             }
@@ -316,10 +345,11 @@ namespace SalsaNOW
         private const string UBlockOriginAddonId = "uBlock0@raymondhill.net";
         private const string UBlockOriginXpiUrl = "https://addons.mozilla.org/firefox/downloads/latest/ublock-origin/latest.xpi";
 
-        internal static async Task InstallWaterfoxUBlockAsync(string waterfoxDir)
+        internal static async Task InstallWaterfoxUBlockAsync(string waterfoxDir, CancellationToken cancelToken = default)
         {
             try
             {
+                cancelToken.ThrowIfCancellationRequested();
                 if (string.IsNullOrEmpty(waterfoxDir) || !Directory.Exists(waterfoxDir)) return;
                 string extDir = Path.Combine(waterfoxDir, "distribution", "extensions");
                 Directory.CreateDirectory(extDir);
@@ -327,15 +357,25 @@ namespace SalsaNOW
                 if (!File.Exists(xpiPath) || new FileInfo(xpiPath).Length < MinDownloadBytes)
                 {
                     string tmp = xpiPath + ".download";
-                    await NetUtils.DownloadFileAsync(UBlockOriginXpiUrl, tmp, 45000, 3).ConfigureAwait(false);
-                    VerifyDownloadedSize(tmp, "uBlock Origin");
-                    if (File.Exists(xpiPath)) File.Delete(xpiPath);
-                    File.Move(tmp, xpiPath);
-                    NativeMethods.RemoveZoneIdentifier(xpiPath);
+                    try
+                    {
+                        await NetUtils.DownloadFileAsync(UBlockOriginXpiUrl, tmp, 45000, 3, cancelToken).ConfigureAwait(false);
+                        cancelToken.ThrowIfCancellationRequested();
+                        VerifyDownloadedSize(tmp, "uBlock Origin");
+                        if (File.Exists(xpiPath)) File.Delete(xpiPath);
+                        File.Move(tmp, xpiPath);
+                        NativeMethods.RemoveZoneIdentifier(xpiPath);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                        throw;
+                    }
                 }
                 ConfigureWaterfoxDoh(waterfoxDir);
                 SalsaLogger.Info("Waterfox: uBlock Origin preparado (" + Path.GetFileName(xpiPath) + ").");
             }
+            catch (OperationCanceledException) { throw; }
             catch (Exception ex)
             {
                 SalsaLogger.Warn("Waterfox uBlock prefetch warning (se usara URL de Mozilla): " + NetUtils.DescribeError(ex));
@@ -649,10 +689,11 @@ namespace SalsaNOW
         }
 
         // Downloads and prepares portable Open-Shell in parallel with apps so the left Start button opens a real menu.
-        internal static async Task PrepareOpenShellAsync(string globalDirectory)
+        internal static async Task PrepareOpenShellAsync(string globalDirectory, CancellationToken cancelToken = default)
         {
             try
             {
+                cancelToken.ThrowIfCancellationRequested();
                 string openShellDir = GetOpenShellDir(globalDirectory);
                 string exePath = Path.Combine(openShellDir, "StartMenu.exe");
                 if (!File.Exists(exePath))
@@ -666,7 +707,8 @@ namespace SalsaNOW
                         {
                             try { Directory.Delete(openShellDir, true); } catch { }
                         }
-                        await NetUtils.DownloadFileAsync(OpenShellUrl, zipPath, 120000);
+                        await NetUtils.DownloadFileAsync(OpenShellUrl, zipPath, 120000, 3, cancelToken);
+                        cancelToken.ThrowIfCancellationRequested();
                         VerifyDownloadedSize(zipPath, "Open-Shell");
                         ZipFile.ExtractToDirectory(zipPath, openShellDir);
                         if (!File.Exists(exePath))
@@ -691,6 +733,10 @@ namespace SalsaNOW
                     if (!string.Equals(raw, adapted, StringComparison.Ordinal))
                         File.WriteAllText(xmlPath, adapted);
                 }
+            }
+            catch (OperationCanceledException)
+            {
+                SalsaLogger.Info("Open-Shell omitted (clean mode [DEL]).");
             }
             catch (Exception ex)
             {

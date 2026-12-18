@@ -729,5 +729,234 @@ namespace SalsaNOW
                 }
             }
         }
+
+        // ============================================================
+        // 4. Windows Preferences & Custom Wallpaper Persistence
+        // ============================================================
+
+        private const string MouseSubKey = @"Control Panel\Mouse";
+        private const string PersonalizeSubKey = @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+        private const string ExplorerAdvSubKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
+
+        private static readonly string[] MouseStringKeys = { "MouseSensitivity", "MouseSpeed", "MouseThreshold1", "MouseThreshold2", "SwapMouseButtons" };
+        private static readonly string[] DesktopStringKeys = { "Wallpaper", "WallpaperStyle", "TileWallpaper" };
+        private static readonly string[] DesktopDwordKeys = { "LogPixels", "Win8DpiScaling" };
+        private static readonly string[] PersonalizeDwordKeys = { "AppsUseLightTheme", "SystemUsesLightTheme", "EnableTransparency", "ColorPrevalence" };
+        private static readonly string[] ExplorerAdvDwordKeys = { "TaskbarAl", "HideFileExt", "Hidden", "ShowTaskViewButton", "TaskbarDa", "TaskbarMn", "LaunchTo" };
+
+        private static readonly HashSet<string> WallpaperExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ".png", ".jpg", ".jpeg", ".bmp"
+        };
+
+        internal sealed class WindowsPrefsSnapshot
+        {
+            public Dictionary<string, string> Mouse = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            public Dictionary<string, string> DesktopStrings = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            public Dictionary<string, int> DesktopDwords = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            public Dictionary<string, int> Personalize = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            public Dictionary<string, int> ExplorerAdvanced = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        }
+
+        internal static WindowsPrefsSnapshot CaptureWindowsPrefsSnapshot(RegistryKey rootOverride = null)
+        {
+            RegistryKey root = rootOverride ?? Registry.CurrentUser;
+            var snap = new WindowsPrefsSnapshot();
+            ReadSelectedStrings(root, MouseSubKey, MouseStringKeys, snap.Mouse);
+            ReadSelectedStrings(root, DesktopSubKey, DesktopStringKeys, snap.DesktopStrings);
+            ReadSelectedDwords(root, DesktopSubKey, DesktopDwordKeys, snap.DesktopDwords);
+            ReadSelectedDwords(root, PersonalizeSubKey, PersonalizeDwordKeys, snap.Personalize);
+            ReadSelectedDwords(root, ExplorerAdvSubKey, ExplorerAdvDwordKeys, snap.ExplorerAdvanced);
+            return snap;
+        }
+
+        internal static string CaptureWindowsPrefsJson(RegistryKey rootOverride = null)
+        {
+            return JsonConvert.SerializeObject(CaptureWindowsPrefsSnapshot(rootOverride), Formatting.Indented);
+        }
+
+        internal static string ComputeWindowsPrefsSignature(RegistryKey rootOverride = null)
+        {
+            try
+            {
+                string json = CaptureWindowsPrefsJson(rootOverride);
+                using (var sha = SHA256.Create())
+                {
+                    byte[] h = sha.ComputeHash(Encoding.UTF8.GetBytes(json));
+                    var sb = new StringBuilder(h.Length * 2);
+                    foreach (byte b in h) sb.Append(b.ToString("x2"));
+                    return sb.ToString();
+                }
+            }
+            catch { return ""; }
+        }
+
+        internal static bool RestoreWindowsPrefsJson(string json, bool applyToSystem = true, RegistryKey rootOverride = null)
+        {
+            if (string.IsNullOrWhiteSpace(json)) return false;
+            var snap = JsonConvert.DeserializeObject<WindowsPrefsSnapshot>(json);
+            if (snap == null) return false;
+
+            RegistryKey root = rootOverride ?? Registry.CurrentUser;
+            WriteSelectedStrings(root, MouseSubKey, snap.Mouse);
+            WriteSelectedStrings(root, DesktopSubKey, snap.DesktopStrings);
+            WriteSelectedDwords(root, DesktopSubKey, snap.DesktopDwords);
+            WriteSelectedDwords(root, PersonalizeSubKey, snap.Personalize);
+            WriteSelectedDwords(root, ExplorerAdvSubKey, snap.ExplorerAdvanced);
+
+            if (applyToSystem)
+            {
+                try
+                {
+                    NativeMethods.BroadcastSettingChange("ImmersiveColorSet");
+                    NativeMethods.BroadcastSettingChange("TraySettings");
+                    NativeMethods.BroadcastSettingChange("Environment");
+                }
+                catch { }
+            }
+            return true;
+        }
+
+        internal static string ResolveActiveWallpaperPath(RegistryKey rootOverride = null)
+        {
+            try
+            {
+                RegistryKey root = rootOverride ?? Registry.CurrentUser;
+                using (var k = root.OpenSubKey(DesktopSubKey, false))
+                {
+                    string wp = Convert.ToString(k != null ? k.GetValue("Wallpaper") : null) ?? "";
+                    if (!string.IsNullOrWhiteSpace(wp) && File.Exists(wp))
+                        return wp.Trim();
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        internal static bool IsValidCustomWallpaperPath(string filePath, long maxBytes = 8L * 1024 * 1024)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath)) return false;
+                string ext = Path.GetExtension(filePath);
+                if (string.IsNullOrEmpty(ext) || !WallpaperExtensions.Contains(ext)) return false;
+                long len = new FileInfo(filePath).Length;
+                return len > 1024 && len <= maxBytes;
+            }
+            catch { return false; }
+        }
+
+        internal static string StageCustomWallpaper(string winCfgStageDir, string wallpaperPathOverride = null)
+        {
+            try
+            {
+                string src = !string.IsNullOrEmpty(wallpaperPathOverride) ? wallpaperPathOverride : ResolveActiveWallpaperPath();
+                if (!IsValidCustomWallpaperPath(src)) return null;
+                string name = Path.GetFileName(src) ?? "";
+                // Skip staging the auto-generated abstract default wallpaper
+                if (name.Equals("desktop_bg.png", StringComparison.OrdinalIgnoreCase)) return null;
+
+                string ext = Path.GetExtension(src).ToLowerInvariant();
+                Directory.CreateDirectory(winCfgStageDir);
+                string dst = Path.Combine(winCfgStageDir, "custom_wallpaper" + ext);
+                File.Copy(src, dst, true);
+                return dst;
+            }
+            catch { return null; }
+        }
+
+        internal static string RestoreCustomWallpaper(string extractedWinCfgDir, string localAppDataOverride = null, bool applyToSystem = true)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(extractedWinCfgDir) || !Directory.Exists(extractedWinCfgDir)) return null;
+                string hit = Directory.EnumerateFiles(extractedWinCfgDir, "custom_wallpaper.*")
+                    .FirstOrDefault(f => IsValidCustomWallpaperPath(f));
+                if (string.IsNullOrEmpty(hit)) return null;
+
+                string local = !string.IsNullOrEmpty(localAppDataOverride)
+                    ? localAppDataOverride
+                    : Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                Directory.CreateDirectory(local);
+                string dst = Path.Combine(local, Path.GetFileName(hit));
+                File.Copy(hit, dst, true);
+
+                if (applyToSystem)
+                {
+                    BackgroundTasks.SetPreferredWallpaperPath(dst);
+                    NativeMethods.SetDesktopWallpaper(dst);
+                }
+                return dst;
+            }
+            catch { return null; }
+        }
+
+        private static void ReadSelectedStrings(RegistryKey root, string subKey, string[] names, Dictionary<string, string> target)
+        {
+            try
+            {
+                using (var k = root.OpenSubKey(subKey, false))
+                {
+                    if (k == null) return;
+                    foreach (string n in names)
+                    {
+                        object v = k.GetValue(n);
+                        if (v != null) target[n] = Convert.ToString(v);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static void ReadSelectedDwords(RegistryKey root, string subKey, string[] names, Dictionary<string, int> target)
+        {
+            try
+            {
+                using (var k = root.OpenSubKey(subKey, false))
+                {
+                    if (k == null) return;
+                    foreach (string n in names)
+                    {
+                        object v = k.GetValue(n);
+                        if (v == null) continue;
+                        int iv;
+                        if (int.TryParse(Convert.ToString(v), out iv)) target[n] = iv;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static void WriteSelectedStrings(RegistryKey root, string subKey, Dictionary<string, string> values)
+        {
+            if (values == null || values.Count == 0) return;
+            try
+            {
+                using (var k = root.CreateSubKey(subKey, true))
+                {
+                    if (k == null) return;
+                    foreach (var kv in values)
+                        if (!string.IsNullOrEmpty(kv.Key) && kv.Value != null)
+                            k.SetValue(kv.Key, kv.Value, RegistryValueKind.String);
+                }
+            }
+            catch { }
+        }
+
+        private static void WriteSelectedDwords(RegistryKey root, string subKey, Dictionary<string, int> values)
+        {
+            if (values == null || values.Count == 0) return;
+            try
+            {
+                using (var k = root.CreateSubKey(subKey, true))
+                {
+                    if (k == null) return;
+                    foreach (var kv in values)
+                        if (!string.IsNullOrEmpty(kv.Key))
+                            k.SetValue(kv.Key, kv.Value, RegistryValueKind.DWord);
+                }
+            }
+            catch { }
+        }
     }
 }

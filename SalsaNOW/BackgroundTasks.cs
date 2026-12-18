@@ -617,8 +617,10 @@ namespace SalsaNOW
                 {
                     string localWallpaper = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "desktop_bg.png");
                     GenerateDarkAbstractWallpaper(localWallpaper);
-                    if (NativeMethods.SetDesktopWallpaper(localWallpaper))
-                        SalsaLogger.Info("Desktop wallpaper set (dark abstract).");
+                    string preferred = _preferredWallpaperPath;
+                    string targetWp = (!string.IsNullOrEmpty(preferred) && File.Exists(preferred)) ? preferred : localWallpaper;
+                    if (NativeMethods.SetDesktopWallpaper(targetWp))
+                        SalsaLogger.Info("Desktop wallpaper set (" + Path.GetFileName(targetWp) + ").");
                 }
                 catch (Exception ex)
                 {
@@ -684,26 +686,85 @@ namespace SalsaNOW
             }
         }
 
-        public static async Task StartLightweightPersistAsync(string globalDirectory, CancellationToken token)
-        {
-            string regDir = Path.Combine(globalDirectory, "RegBackup");
-            string[] regTargets = new[]
-            {
-                @"HKCU\Software\Explorer++|explorerpp.reg",
-                @"HKCU\Software\OpenShell|openshell.reg",
-                @"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband|taskband.reg"
-            };
+        private static volatile string _preferredWallpaperPath = null;
 
+        internal static readonly string[] RegBackupTargets = new[]
+        {
+            @"HKCU\Software\Explorer++|explorerpp.reg",
+            @"HKCU\Software\OpenShell|openshell.reg",
+            @"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband|taskband.reg"
+        };
+
+        internal static void SetPreferredWallpaperPath(string path)
+        {
+            if (!string.IsNullOrWhiteSpace(path)) _preferredWallpaperPath = path;
+        }
+
+        internal static bool ReapplyWallpaper()
+        {
             try
             {
+                string wp = _preferredWallpaperPath;
+                if (string.IsNullOrEmpty(wp) || !File.Exists(wp))
+                {
+                    string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                    string fallback = Path.Combine(local, "desktop_bg.png");
+                    if (File.Exists(fallback)) wp = fallback;
+                }
+                if (!string.IsNullOrEmpty(wp) && File.Exists(wp))
+                    return NativeMethods.SetDesktopWallpaper(wp);
+            }
+            catch { }
+            return false;
+        }
+
+        internal static void ExportRegBackupFiles(string globalDirectory)
+        {
+            if (string.IsNullOrEmpty(globalDirectory)) return;
+            try
+            {
+                string regDir = Path.Combine(globalDirectory, "RegBackup");
                 Directory.CreateDirectory(regDir);
-                foreach (string item in regTargets)
+                foreach (string item in RegBackupTargets)
+                {
+                    string[] parts = item.Split('|');
+                    string file = Path.Combine(regDir, parts[1]);
+                    RunHidden("reg.exe", "export \"" + parts[0] + "\" \"" + file + "\" /y");
+                }
+            }
+            catch { }
+        }
+
+        internal static int ImportRegBackupFiles(string globalDirectory)
+        {
+            if (string.IsNullOrEmpty(globalDirectory)) return 0;
+            int imported = 0;
+            try
+            {
+                string regDir = Path.Combine(globalDirectory, "RegBackup");
+                if (!Directory.Exists(regDir)) return 0;
+                foreach (string item in RegBackupTargets)
                 {
                     string[] parts = item.Split('|');
                     string file = Path.Combine(regDir, parts[1]);
                     if (!File.Exists(file)) continue;
                     RunHidden("reg.exe", "import \"" + file + "\"");
+                    imported++;
                 }
+                if (imported > 0)
+                    NativeMethods.BroadcastSettingChange("TraySettings");
+            }
+            catch { }
+            return imported;
+        }
+
+        public static async Task StartLightweightPersistAsync(string globalDirectory, CancellationToken token)
+        {
+            string regDir = Path.Combine(globalDirectory, "RegBackup");
+            try
+            {
+                Directory.CreateDirectory(regDir);
+                ImportRegBackupFiles(globalDirectory);
             }
             catch { }
 
@@ -714,12 +775,7 @@ namespace SalsaNOW
                     while (!token.IsCancellationRequested)
                     {
                         await Task.Delay(15000, token);
-                        foreach (string item in regTargets)
-                        {
-                            string[] parts = item.Split('|');
-                            string file = Path.Combine(regDir, parts[1]);
-                            RunHidden("reg.exe", "export \"" + parts[0] + "\" \"" + file + "\" /y");
-                        }
+                        ExportRegBackupFiles(globalDirectory);
                     }
                 }
                 catch (TaskCanceledException) { }

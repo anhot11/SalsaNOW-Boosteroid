@@ -52,6 +52,7 @@ namespace SalsaNOW
         private static string uninstallAiId = null;
         private static string purgeAiId = null;
         private static bool skipConsoleUi = false;
+        private static bool cleanMode = false;
         private static bool selfTest = false;
         private static bool showHelp = false;
         private static string diagHookUrl = null;
@@ -125,6 +126,13 @@ namespace SalsaNOW
                 else if (a == "--uninstall-ai" && i + 1 < args.Length) { uninstallAiId = args[++i]; flags.Add(uninstallAiId); }
                 else if (a == "--purge-ai" && i + 1 < args.Length) { purgeAiId = args[++i]; flags.Add(purgeAiId); }
                 else if (a == "--no-ui") skipConsoleUi = true;
+                else if (a == "--clean" || a == "--fresh" || a == "--no-restore")
+                {
+                    cleanMode = true;
+                    skipApps = true;
+                    skipAiRestore = true;
+                    enableSaveSync = false;
+                }
                 else if (a == "--self-test") selfTest = true;
                 else if (a == "--help" || a == "-h" || a == "/?") showHelp = true;
                 else if (a == "--diag-hook" && i + 1 < args.Length) { diagHookUrl = args[++i]; }
@@ -262,108 +270,146 @@ namespace SalsaNOW
                 NvidiaManager.TrySetPreferMaxPerformance();
 
             bool useLoadingUi = !diagOnly && !skipConsoleUi && ConsoleUi.IsInteractiveConsole();
-            if (useLoadingUi)
+            using (var cleanAppsCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token))
             {
-                ConsoleUi.StartPipeline(new[]
+                Action onCleanMode = () =>
                 {
-                    new UiStepItem { Id = "env", Title = "Preparar entorno VM, DNS y bloqueo de sesion", State = UiStepState.Active },
-                    new UiStepItem { Id = "apps", Title = skipApps ? "Apps base (omitido)" : "Instalar apps base (Waterfox, 7-Zip, CloudStore...)", State = skipApps ? UiStepState.Skipped : UiStepState.Active },
-                    new UiStepItem { Id = "sync", Title = enableSaveSync ? "Restaurar cuentas, cookies y manifiesto (DataSync)" : "DataSync (desactivado)", State = enableSaveSync ? UiStepState.Pending : UiStepState.Skipped },
-                    new UiStepItem { Id = "ai", Title = skipAiRestore ? "Auto-reinstalacion de IAs (--no-ai-restore)" : "IAs guardadas (fase cancelable)", State = skipAiRestore ? UiStepState.Skipped : UiStepState.Pending }
-                }, cts.Token);
-            }
-
-            try
-            {
-                Task preUploadTask = (!skipDiag && preReport != null)
-                    ? DiagCollector.UploadReportAsync(globalDirectory, preReport, sw.ElapsedMilliseconds, autoUploadDiag, "pre", diagHookUrl)
-                    : Task.CompletedTask;
-
-                Task envGroupTask = !diagOnly
-                    ? Task.Run(async () =>
-                    {
-                        var envSw = Stopwatch.StartNew();
-                        await BackgroundTasks.PrepareBoosteroidAsync(
-                            cts.Token,
-                            suspendVmAgents,
-                            setWallpaper,
-                            runCleanup: enableCleanup,
-                            closeHandles: !noHandleClose,
-                            resetExplorer: !skipExplorerReset,
-                            darkTheme: enableDarkTheme,
-                            globalDirectory: globalDirectory).ConfigureAwait(false);
-                        if (enableStartMenu)
-                            await AppInstaller.PrepareOpenShellAsync(globalDirectory).ConfigureAwait(false);
-                        envSw.Stop();
-                        if (useLoadingUi)
-                            ConsoleUi.UpdateStep("env", UiStepState.Done, "Entorno VM, DNS y bloqueo de sesion", null, envSw.Elapsed.TotalSeconds);
-                    })
-                    : Task.CompletedTask;
-
-                Task appsTask = (!diagOnly && !skipApps)
-                    ? Task.Run(async () =>
-                    {
-                        var appsSw = Stopwatch.StartNew();
-                        await InstallAppsSafeAsync().ConfigureAwait(false);
-                        appsSw.Stop();
-                        if (useLoadingUi)
-                            ConsoleUi.UpdateStep("apps", UiStepState.Done, "Apps base instaladas (Waterfox, utilidades)", "", appsSw.Elapsed.TotalSeconds);
-                    })
-                    : Task.CompletedTask;
-
-                await Task.WhenAll(envGroupTask, appsTask, preUploadTask);
-                sw.Stop();
-
-                if (!diagOnly && enableStartMenu)
-                {
-                    AppInstaller.EnsureOpenShellRunning(globalDirectory);
-                    if (!exitAfterSetup)
-                        AppInstaller.StartOpenShellWatch(globalDirectory, cts.Token);
-                }
-
-                if (!diagOnly && enableSaveSync)
-                {
-                    var syncSw = Stopwatch.StartNew();
+                    cleanMode = true;
+                    skipApps = true;
+                    skipAiRestore = true;
+                    enableSaveSync = false;
+                    try { cleanAppsCts.Cancel(); } catch { }
                     if (useLoadingUi)
                     {
-                        ConsoleUi.UpdateStep("sync", UiStepState.Active, "Restaurando cuentas, cookies y manifiesto...", "Conectando con DataSync...");
-                        ConsoleUi.SetActiveProgress("Restaurando sesion guardada (DataSync)", "Cookies de Waterfox, chats y manifiesto de IAs...", null);
+                        ConsoleUi.UpdateStep("apps", UiStepState.Cancelled, "Apps base (omitido por [DEL])", "Sin Waterfox ni apps preinstaladas");
+                        ConsoleUi.UpdateStep("sync", UiStepState.Skipped, "DataSync (modo limpio [DEL])", "Sin cookies ni datos restaurados");
+                        ConsoleUi.UpdateStep("ai", UiStepState.Skipped, "IAs guardadas (modo limpio [DEL])", "Guardado en la nube protegido");
                     }
-                    try
-                    {
-                        if (DataSync.HasSecretConfigured())
-                            SalsaLogger.Info("DataSync: restore starting (account=" + DataSync.GetSteamAccountId() + ")");
-                        await DataSync.RestoreAsync(globalDirectory, exeLoc, cts.Token);
-                        if (useLoadingUi)
-                            ConsoleUi.UpdateStep("sync", UiStepState.Done, "Cuentas, cookies y manifiesto restaurados", "", syncSw.Elapsed.TotalSeconds);
-                    }
-                    catch (Exception ex)
-                    {
-                        SalsaLogger.Warn("DataSync restore failed: " + ex.Message);
-                        if (useLoadingUi)
-                            ConsoleUi.UpdateStep("sync", UiStepState.Failed, "DataSync restore aviso", ex.Message, syncSw.Elapsed.TotalSeconds);
-                    }
-                }
-
-                if (!diagOnly)
-                {
-                    AiManager.WriteInstallerBat(exeLoc, globalDirectory);
-                    if (!exitAfterSetup && !skipAiRestore)
-                    {
-                        if (useLoadingUi)
-                            await AiManager.RestoreSavedAisWithUiAsync(globalDirectory, exeLoc, cts.Token);
-                        else
-                            AiManager.StartAutoRestoreBackground(globalDirectory, exeLoc, cts.Token);
-                    }
-                }
+                };
 
                 if (useLoadingUi)
-                    ConsoleUi.CompletePipelineAndClose("Entorno Boosteroid listo", keepConsole);
-            }
-            finally
-            {
-                if (useLoadingUi && ConsoleUi.IsActive)
-                    ConsoleUi.StopPipeline(hideConsoleWhenDone: !keepConsole);
+                {
+                    ConsoleUi.CleanModeRequestedEvent += onCleanMode;
+                    ConsoleUi.StartPipeline(new[]
+                    {
+                        new UiStepItem { Id = "env", Title = "Preparar entorno VM, DNS y bloqueo de sesion", State = UiStepState.Active },
+                        new UiStepItem { Id = "apps", Title = skipApps ? "Apps base (omitido)" : "Instalar apps base (Waterfox, 7-Zip, CloudStore...)", State = skipApps ? UiStepState.Skipped : UiStepState.Active },
+                        new UiStepItem { Id = "sync", Title = enableSaveSync ? "Restaurar cuentas, cookies y manifiesto (DataSync)" : "DataSync (desactivado)", State = enableSaveSync ? UiStepState.Pending : UiStepState.Skipped },
+                        new UiStepItem { Id = "ai", Title = skipAiRestore ? "Auto-reinstalacion de IAs (--no-ai-restore)" : "IAs guardadas (fase cancelable)", State = skipAiRestore ? UiStepState.Skipped : UiStepState.Pending }
+                    }, cts.Token);
+                }
+
+                try
+                {
+                    Task preUploadTask = (!skipDiag && preReport != null)
+                        ? DiagCollector.UploadReportAsync(globalDirectory, preReport, sw.ElapsedMilliseconds, autoUploadDiag, "pre", diagHookUrl)
+                        : Task.CompletedTask;
+
+                    Task envGroupTask = !diagOnly
+                        ? Task.Run(async () =>
+                        {
+                            var envSw = Stopwatch.StartNew();
+                            await BackgroundTasks.PrepareBoosteroidAsync(
+                                cts.Token,
+                                suspendVmAgents,
+                                setWallpaper,
+                                runCleanup: enableCleanup,
+                                closeHandles: !noHandleClose,
+                                resetExplorer: !skipExplorerReset,
+                                darkTheme: enableDarkTheme,
+                                globalDirectory: globalDirectory).ConfigureAwait(false);
+                            if (enableStartMenu && !cleanMode)
+                                await AppInstaller.PrepareOpenShellAsync(globalDirectory, cleanAppsCts.Token).ConfigureAwait(false);
+                            envSw.Stop();
+                            if (useLoadingUi)
+                                ConsoleUi.UpdateStep("env", UiStepState.Done, "Entorno VM, DNS y bloqueo de sesion", null, envSw.Elapsed.TotalSeconds);
+                        })
+                        : Task.CompletedTask;
+
+                    Task appsTask = (!diagOnly && !skipApps)
+                        ? Task.Run(async () =>
+                        {
+                            var appsSw = Stopwatch.StartNew();
+                            await InstallAppsSafeAsync(cleanAppsCts.Token).ConfigureAwait(false);
+                            appsSw.Stop();
+                            if (useLoadingUi)
+                            {
+                                if (cleanMode)
+                                    ConsoleUi.UpdateStep("apps", UiStepState.Cancelled, "Apps base canceladas [DEL]", "Sin apps preinstaladas", appsSw.Elapsed.TotalSeconds);
+                                else
+                                    ConsoleUi.UpdateStep("apps", UiStepState.Done, "Apps base instaladas (Waterfox, utilidades)", "", appsSw.Elapsed.TotalSeconds);
+                            }
+                        })
+                        : Task.CompletedTask;
+
+                    await Task.WhenAll(envGroupTask, appsTask, preUploadTask);
+                    sw.Stop();
+
+                    if (!diagOnly && enableStartMenu && !cleanMode)
+                    {
+                        AppInstaller.EnsureOpenShellRunning(globalDirectory);
+                        if (!exitAfterSetup)
+                            AppInstaller.StartOpenShellWatch(globalDirectory, cts.Token);
+                    }
+
+                    if (!diagOnly && enableSaveSync && !cleanMode)
+                    {
+                        var syncSw = Stopwatch.StartNew();
+                        if (useLoadingUi)
+                        {
+                            ConsoleUi.UpdateStep("sync", UiStepState.Active, "Restaurando cuentas, cookies y manifiesto...", "Conectando con DataSync...");
+                            ConsoleUi.SetActiveProgress("Restaurando sesion guardada (DataSync)", "Cookies, idioma, fondo, RegBackup y chats...", null);
+                        }
+                        try
+                        {
+                            if (DataSync.HasSecretConfigured())
+                                SalsaLogger.Info("DataSync: restore starting (account=" + DataSync.GetSteamAccountId() + ")");
+                            await DataSync.RestoreAsync(globalDirectory, exeLoc, cleanAppsCts.Token);
+                            if (useLoadingUi)
+                            {
+                                if (cleanMode)
+                                    ConsoleUi.UpdateStep("sync", UiStepState.Skipped, "DataSync omitido [DEL]", "Sin cookies ni datos restaurados", syncSw.Elapsed.TotalSeconds);
+                                else
+                                    ConsoleUi.UpdateStep("sync", UiStepState.Done, "Cuentas, cookies, idioma y fondo restaurados", "", syncSw.Elapsed.TotalSeconds);
+                            }
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            if (useLoadingUi)
+                                ConsoleUi.UpdateStep("sync", UiStepState.Skipped, "DataSync omitido [DEL]", "Guardado en la nube protegido", syncSw.Elapsed.TotalSeconds);
+                        }
+                        catch (Exception ex)
+                        {
+                            SalsaLogger.Warn("DataSync restore failed: " + ex.Message);
+                            if (useLoadingUi)
+                                ConsoleUi.UpdateStep("sync", UiStepState.Failed, "DataSync restore aviso", ex.Message, syncSw.Elapsed.TotalSeconds);
+                        }
+                    }
+
+                    if (!diagOnly)
+                    {
+                        AiManager.WriteInstallerBat(exeLoc, globalDirectory);
+                        if (!exitAfterSetup && !skipAiRestore && !cleanMode)
+                        {
+                            if (useLoadingUi)
+                                await AiManager.RestoreSavedAisWithUiAsync(globalDirectory, exeLoc, cts.Token);
+                            else
+                                AiManager.StartAutoRestoreBackground(globalDirectory, exeLoc, cts.Token);
+                        }
+                    }
+
+                    if (useLoadingUi)
+                        ConsoleUi.CompletePipelineAndClose(cleanMode ? "Entorno limpio listo [DEL]" : "Entorno Boosteroid listo", keepConsole);
+                }
+                finally
+                {
+                    if (useLoadingUi)
+                    {
+                        ConsoleUi.CleanModeRequestedEvent -= onCleanMode;
+                        if (ConsoleUi.IsActive)
+                            ConsoleUi.StopPipeline(hideConsoleWhenDone: !keepConsole);
+                    }
+                }
             }
 
             WriteTestSuiteLaunchers(exeLoc);
@@ -620,9 +666,10 @@ namespace SalsaNOW
             catch { }
         }
 
-        static async Task InstallAppsSafeAsync()
+        static async Task InstallAppsSafeAsync(CancellationToken cancelToken)
         {
-            try { await AppInstaller.AppsInstallAsync(globalDirectory, customAppsJsonPath, useRemoteApps, openBrowser); }
+            try { await AppInstaller.AppsInstallAsync(globalDirectory, customAppsJsonPath, useRemoteApps, openBrowser, cancelToken); }
+            catch (OperationCanceledException) { SalsaLogger.Info("Apps install cancelled (clean mode [DEL])."); }
             catch (Exception ex) { SalsaLogger.Error("Apps install failed: " + ex.Message); }
         }
 
@@ -638,6 +685,7 @@ namespace SalsaNOW
             Console.WriteLine("  --purge-ai <i|all> Borra datos, sesiones, archivos y manifiesto de la IA");
             Console.WriteLine("  --no-ai-restore    No auto-reinstala IAs previas al iniciar");
             Console.WriteLine("  --no-ui            Omite la pantalla de carga CLI animada al iniciar");
+            Console.WriteLine("  --clean, --fresh   Inicia limpio sin apps preinstaladas, cookies ni guardado");
             Console.WriteLine("  --keep-console     Mantiene visible la ventana de consola");
             Console.WriteLine("  --log              Guarda runtime.log en RuntimeData");
             Console.WriteLine("  --open-browser     Abre Waterfox al finalizar la instalacion");
@@ -764,6 +812,35 @@ namespace SalsaNOW
                 var langParsed = Newtonsoft.Json.JsonConvert.DeserializeObject<LanguageAndBrowserSync.LanguageSnapshot>(langJsonSample);
                 if (langParsed == null || langParsed.Intl == null)
                     throw new Exception("CaptureLanguageSnapshotJson roundtrip failed");
+
+                string prefsJsonSample = LanguageAndBrowserSync.CaptureWindowsPrefsJson();
+                var prefsParsed = Newtonsoft.Json.JsonConvert.DeserializeObject<LanguageAndBrowserSync.WindowsPrefsSnapshot>(prefsJsonSample);
+                if (prefsParsed == null || prefsParsed.Mouse == null || prefsParsed.Personalize == null)
+                    throw new Exception("CaptureWindowsPrefsJson roundtrip failed");
+
+                string wpSrcDir = Path.Combine(tempDir, "wp_src");
+                string wpStageDir = Path.Combine(tempDir, "wp_stage");
+                string wpLocalDir = Path.Combine(tempDir, "wp_local");
+                Directory.CreateDirectory(wpSrcDir);
+                string defaultWp = Path.Combine(wpSrcDir, "desktop_bg.png");
+                string customWp = Path.Combine(wpSrcDir, "mi_fondo.png");
+                File.WriteAllBytes(defaultWp, new byte[4096]);
+                File.WriteAllBytes(customWp, new byte[4096]);
+                if (LanguageAndBrowserSync.StageCustomWallpaper(wpStageDir, defaultWp) != null)
+                    throw new Exception("StageCustomWallpaper should ignore auto-generated desktop_bg.png");
+                string stagedWp = LanguageAndBrowserSync.StageCustomWallpaper(wpStageDir, customWp);
+                if (string.IsNullOrEmpty(stagedWp) || !File.Exists(stagedWp))
+                    throw new Exception("StageCustomWallpaper failed to copy custom wallpaper");
+                string restoredWp = LanguageAndBrowserSync.RestoreCustomWallpaper(wpStageDir, wpLocalDir, applyToSystem: false);
+                if (string.IsNullOrEmpty(restoredWp) || !File.Exists(restoredWp))
+                    throw new Exception("RestoreCustomWallpaper failed");
+
+                if (DataSync.ShouldUploadStageFiles(new[] { @"WindowsConfig\prefs.json" }))
+                    throw new Exception("ShouldUploadStageFiles accepted empty prefs-only stub");
+                if (!DataSync.ShouldUploadStageFiles(new[] { @"UserProfile\.gitconfig" }) ||
+                    !DataSync.ShouldUploadStageFiles(new[] { @"Roaming\Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt" }) ||
+                    !DataSync.ShouldUploadStageFiles(new[] { @"Local\Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json" }))
+                    throw new Exception("ShouldUploadStageFiles rejected dev config persistence files");
                 if (DataSync.ShouldIncludeSyncPath(braveTmp, Path.Combine(braveTmp, @"Default\Cache\data_0"), false))
                     throw new Exception("Brave Cache directory was not excluded");
                 if (!DataSync.ShouldIncludeSyncPath(braveTmp, Path.Combine(braveTmp, @"Default\Network\Cookies"), false))

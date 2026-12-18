@@ -173,6 +173,17 @@ namespace SalsaNOW
                                 SalsaLogger.Warn(rmsg);
                                 TimelineMonitor.Record(rmsg);
                                 _ = Task.Run(() => { try { DiagCollector.SendUrgentAlertSync("[watch] " + rmsg); } catch { } });
+                                _ = Task.Run(async () =>
+                                {
+                                    try
+                                    {
+                                        await Task.Delay(2500).ConfigureAwait(false);
+                                        BackgroundTasks.ReapplyWallpaper();
+                                        await Task.Delay(3500).ConfigureAwait(false);
+                                        BackgroundTasks.ReapplyWallpaper();
+                                    }
+                                    catch { }
+                                });
                             }
                             if (!IsTargetSuspended("main"))
                             {

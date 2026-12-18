@@ -59,6 +59,7 @@ namespace SalsaNOW
         private static volatile bool _running = false;
         private static volatile bool _aiPhaseActive = false;
         private static volatile bool _skipRemainingAisRequested = false;
+        private static volatile bool _cleanModeRequested = false;
         private static Task _renderTask = null;
         private static CancellationTokenSource _uiCts = null;
         private static Stopwatch _totalSw = new Stopwatch();
@@ -66,10 +67,12 @@ namespace SalsaNOW
 
         public static bool IsActive => _running;
         public static bool SkipRemainingAisRequested => _skipRemainingAisRequested;
+        public static bool CleanModeRequested => _cleanModeRequested;
 
         public static event Action CancelCurrentAiRequested;
         public static event Action PurgeCurrentAiRequested;
         public static event Action SkipAllAisRequested;
+        public static event Action CleanModeRequestedEvent;
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern IntPtr GetStdHandle(int nStdHandle);
@@ -119,13 +122,14 @@ namespace SalsaNOW
                 _cardHeader = "RUNTIMEHOST // BOOSTEROID CLI";
                 _cardLabel = "Instalando utilidades base (Waterfox, 7-Zip, CloudStore)...";
                 _cardFoot = "Preparando entorno y barra de tareas";
-                _hintLine = "Apps base primero  |  [Q] Saltar auto-IAs de esta sesion";
+                _hintLine = "[DEL] Modo limpio (sin cookies/apps/guardado)   [Q] Saltar auto-IAs";
                 _lastLog = "";
                 _progress01 = null;
                 _dlDoneBytes = 0;
                 _dlTotalBytes = 0;
                 _aiPhaseActive = false;
                 _skipRemainingAisRequested = false;
+                _cleanModeRequested = false;
                 _lastDrawnLines = 0;
             }
 
@@ -227,9 +231,11 @@ namespace SalsaNOW
             lock (StateLock)
             {
                 _cardLabel = finalSummary ?? "Entorno Boosteroid listo";
-                _cardFoot = _skipRemainingAisRequested
-                    ? "IAs canceladas; Waterfox y utilidades listas"
-                    : "Aplicaciones y sesion sincronizadas";
+                _cardFoot = _cleanModeRequested
+                    ? "Modo limpio: sin cookies, apps preinstaladas ni restauracion"
+                    : (_skipRemainingAisRequested
+                        ? "IAs canceladas; Waterfox y utilidades listas"
+                        : "Aplicaciones y sesion sincronizadas");
                 _progress01 = 1.0;
                 _hintLine = keepConsoleVisible ? "Consola activa (--keep-console)" : "Ocultando ventana en un instante...";
             }
@@ -286,7 +292,23 @@ namespace SalsaNOW
                 while (Console.KeyAvailable)
                 {
                     var key = Console.ReadKey(true);
-                    if (key.Key == ConsoleKey.Q)
+                    if (key.Key == ConsoleKey.Delete)
+                    {
+                        if (!_cleanModeRequested)
+                        {
+                            _cleanModeRequested = true;
+                            _skipRemainingAisRequested = true;
+                            lock (StateLock)
+                            {
+                                _cardLabel = "Modo limpio activado [DEL]...";
+                                _cardFoot = "Cancelando apps base, cookies y datos guardados";
+                                _hintLine = "[DEL] Sesion limpia (guardado en la nube protegido)";
+                            }
+                            try { CleanModeRequestedEvent?.Invoke(); } catch { }
+                            try { SkipAllAisRequested?.Invoke(); } catch { }
+                        }
+                    }
+                    else if (key.Key == ConsoleKey.Q)
                     {
                         _skipRemainingAisRequested = true;
                         lock (StateLock)
@@ -374,10 +396,11 @@ namespace SalsaNOW
             lines.Add("  " + borderCol + "\u256D" + hLine + "\u256E" + RST);
 
             string waveTitle = BuildWaveGradient(hdr, isFinal ? 0.0 : frameIndex * 0.035);
+            bool cleanActive = _cleanModeRequested;
             string badge = isFinal
-                ? Rgb(80, 230, 160) + "\u2713 READY" + RST
-                : (aiActive ? Rgb(217, 119, 87) + "\u25CF AI SYNC" + RST : Rgb(0, 245, 212) + "\u25CF LIVE" + RST);
-            int badgeVisLen = isFinal ? 7 : (aiActive ? 9 : 6);
+                ? (cleanActive ? Rgb(235, 190, 90) + "\u2713 CLEAN" + RST : Rgb(80, 230, 160) + "\u2713 READY" + RST)
+                : (cleanActive ? Rgb(235, 190, 90) + "\u25CF CLEAN" + RST : (aiActive ? Rgb(217, 119, 87) + "\u25CF AI SYNC" + RST : Rgb(0, 245, 212) + "\u25CF LIVE" + RST));
+            int badgeVisLen = isFinal ? 7 : (cleanActive ? 7 : (aiActive ? 9 : 6));
             int pad1 = Math.Max(1, boxW - 2 - hdr.Length - badgeVisLen - 2);
             lines.Add("  " + borderCol + "\u2502" + RST + "  " + BOLD + waveTitle + RST + new string(' ', pad1) + badge + "  " + borderCol + "\u2502" + RST);
 
@@ -455,7 +478,7 @@ namespace SalsaNOW
             if (!string.IsNullOrEmpty(logLine) && !isFinal)
                 lines.Add("  " + DIM + "\u23BF log: " + TruncateVisible(logLine, 68) + RST);
 
-            string hintCol = aiActive ? Rgb(235, 195, 120) : DIM;
+            string hintCol = (aiActive || cleanActive) ? Rgb(235, 195, 120) : DIM;
             lines.Add("  " + hintCol + hint + RST);
             return lines.ToArray();
         }

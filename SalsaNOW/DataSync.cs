@@ -233,10 +233,12 @@ namespace SalsaNOW
             string tempDir = Path.Combine(Path.GetTempPath(), "rh_save_" + Guid.NewGuid().ToString("N"));
             try
             {
-                await NetUtils.DownloadFileAsync("https://ntfy.sh/" + topic + "/json?poll=1&since=all", tempJson, 8000, 2).ConfigureAwait(false);
-                string url = null;
+                token.ThrowIfCancellationRequested();
+                await NetUtils.DownloadFileAsync("https://ntfy.sh/" + topic + "/json?poll=1&since=all", tempJson, 8000, 2, token).ConfigureAwait(false);
+                var candidates = new List<string>();
                 if (File.Exists(tempJson))
                 {
+                    var ntfyUrls = new List<string>();
                     foreach (string line in File.ReadAllLines(tempJson))
                     {
                         try
@@ -244,35 +246,63 @@ namespace SalsaNOW
                             var jo = JObject.Parse(line);
                             string msg = Convert.ToString(jo["message"]) ?? "";
                             var m = Regex.Match(msg, @"https?://sendit\.sh/[^\s""'<>]+", RegexOptions.IgnoreCase);
-                            if (m.Success) url = m.Value.Trim();
+                            if (m.Success) ntfyUrls.Add(m.Value.Trim());
                         }
                         catch { }
                     }
+                    for (int i = ntfyUrls.Count - 1; i >= 0; i--)
+                        AddUniqueUrl(candidates, ntfyUrls[i]);
                 }
 
-                if (string.IsNullOrEmpty(url))
-                {
-                    url = await TryReadFilebinPointerAsync(topic, secret).ConfigureAwait(false);
-                }
+                token.ThrowIfCancellationRequested();
+                string ptrUrl = await TryReadFilebinPointerAsync(topic, secret, "ptr.bin").ConfigureAwait(false);
+                AddUniqueUrl(candidates, ptrUrl);
+                string prevUrl = await TryReadFilebinPointerAsync(topic, secret, "ptr_prev.bin").ConfigureAwait(false);
+                AddUniqueUrl(candidates, prevUrl);
 
-                if (string.IsNullOrEmpty(url))
+                if (candidates.Count == 0)
                 {
                     Log("DataSync: no saved data found for account " + acct);
                     return;
                 }
 
-                await NetUtils.DownloadFileAsync(url, tempEnc, 30000, 2).ConfigureAwait(false);
-                if (!File.Exists(tempEnc) || new FileInfo(tempEnc).Length < 60)
+                string url = null;
+                byte[] plainZip = null;
+                foreach (string cand in candidates)
                 {
-                    Log("DataSync: saved archive missing/empty from " + url);
+                    token.ThrowIfCancellationRequested();
+                    try
+                    {
+                        if (File.Exists(tempEnc)) File.Delete(tempEnc);
+                        await NetUtils.DownloadFileAsync(cand, tempEnc, 30000, 2, token).ConfigureAwait(false);
+                        if (!File.Exists(tempEnc) || new FileInfo(tempEnc).Length < 60)
+                        {
+                            Log("DataSync: candidate missing/empty (" + cand + "), trying fallback...");
+                            continue;
+                        }
+                        plainZip = DecryptArchive(File.ReadAllBytes(tempEnc), secret);
+                        url = cand;
+                        break;
+                    }
+                    catch (OperationCanceledException) { throw; }
+                    catch (Exception dex)
+                    {
+                        Log("DataSync: candidate failed (" + cand + "): " + dex.Message + " -> trying backup slot...");
+                    }
+                }
+
+                if (string.IsNullOrEmpty(url) || plainZip == null)
+                {
+                    Log("DataSync: no valid backup slot could be restored for account " + acct);
                     return;
                 }
 
-                byte[] plainZip = DecryptArchive(File.ReadAllBytes(tempEnc), secret);
+                token.ThrowIfCancellationRequested();
                 File.WriteAllBytes(tempZip, plainZip);
 
                 if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
                 ZipFile.ExtractToDirectory(tempZip, tempDir);
+                token.ThrowIfCancellationRequested();
 
                 string roaming = GetRoaming();
                 string local = GetLocal();
@@ -288,7 +318,15 @@ namespace SalsaNOW
                 CopyOverwrite(Path.Combine(tempDir, "SavedGames"), savedGames);
                 CopyOverwrite(Path.Combine(tempDir, "SteamUserdata"), Path.Combine(steamRoot, "userdata", acct));
                 if (!string.IsNullOrEmpty(globalDirectory))
+                {
                     CopyOverwrite(Path.Combine(tempDir, "RuntimeDataConfig"), globalDirectory);
+                    try
+                    {
+                        int regCount = BackgroundTasks.ImportRegBackupFiles(globalDirectory);
+                        if (regCount > 0) Log("DataSync: imported " + regCount + " RegBackup file(s) (Taskband/OpenShell/Explorer++)");
+                    }
+                    catch { }
+                }
 
                 string gameDir = "";
                 try { if (!string.IsNullOrEmpty(exeLoc)) gameDir = Path.GetDirectoryName(exeLoc); } catch { }
@@ -309,17 +347,30 @@ namespace SalsaNOW
                 if (mirroredBookmarks > 0)
                     Log("DataSync: mirrored " + mirroredBookmarks + " Brave bookmarks into Waterfox");
 
-                // Restore Windows configuration & keyboard language
+                // Restore Windows configuration, preferences, custom wallpaper & keyboard language
                 try
                 {
-                    string langJsonPath = Path.Combine(tempDir, "WindowsConfig", "language.json");
+                    string winCfgDir = Path.Combine(tempDir, "WindowsConfig");
+                    string langJsonPath = Path.Combine(winCfgDir, "language.json");
                     if (File.Exists(langJsonPath) && LanguageAndBrowserSync.RestoreLanguageSnapshotJson(File.ReadAllText(langJsonPath, Encoding.UTF8), applyToSystem: true))
                         Log("DataSync: restored Windows & keyboard language settings");
+
+                    string prefsJsonPath = Path.Combine(winCfgDir, "prefs.json");
+                    if (File.Exists(prefsJsonPath) && LanguageAndBrowserSync.RestoreWindowsPrefsJson(File.ReadAllText(prefsJsonPath, Encoding.UTF8), applyToSystem: true))
+                        Log("DataSync: restored Windows mouse/DPI/theme/taskbar preferences");
+
+                    string restoredWp = LanguageAndBrowserSync.RestoreCustomWallpaper(winCfgDir, local, applyToSystem: true);
+                    if (!string.IsNullOrEmpty(restoredWp))
+                        Log("DataSync: restored custom wallpaper -> " + Path.GetFileName(restoredWp));
                 }
                 catch { }
 
                 _lastUrl = url;
                 Log("DataSync: restored save from " + url + " (account " + acct + ")");
+            }
+            catch (OperationCanceledException)
+            {
+                Log("DataSync: restore cancelled (clean mode [DEL])");
             }
             catch (Exception ex)
             {
@@ -385,42 +436,45 @@ namespace SalsaNOW
                     Path.Combine(roaming, "Waterfox"));
                 try
                 {
+                    string winCfgStage = Path.Combine(staging, "WindowsConfig");
                     string langJson = LanguageAndBrowserSync.CaptureLanguageSnapshotJson();
                     if (!string.IsNullOrWhiteSpace(langJson))
                     {
-                        string langDst = Path.Combine(staging, "WindowsConfig", "language.json");
-                        Directory.CreateDirectory(Path.GetDirectoryName(langDst));
-                        File.WriteAllText(langDst, langJson, new UTF8Encoding(false));
+                        Directory.CreateDirectory(winCfgStage);
+                        File.WriteAllText(Path.Combine(winCfgStage, "language.json"), langJson, new UTF8Encoding(false));
                     }
+                    string prefsJson = LanguageAndBrowserSync.CaptureWindowsPrefsJson();
+                    if (!string.IsNullOrWhiteSpace(prefsJson))
+                    {
+                        Directory.CreateDirectory(winCfgStage);
+                        File.WriteAllText(Path.Combine(winCfgStage, "prefs.json"), prefsJson, new UTF8Encoding(false));
+                    }
+                    LanguageAndBrowserSync.StageCustomWallpaper(winCfgStage);
                 }
                 catch { }
+                // Dev & shell configs (.gitconfig, PowerShell history, Windows Terminal settings)
+                StageSingleFile(Path.Combine(prof, ".gitconfig"), Path.Combine(staging, "UserProfile", ".gitconfig"));
+                StageSingleFile(
+                    Path.Combine(roaming, @"Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt"),
+                    Path.Combine(staging, @"Roaming\Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt"));
+                StageSingleFile(
+                    Path.Combine(local, @"Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json"),
+                    Path.Combine(staging, @"Local\Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json"));
                 CopyShared(Path.Combine(roaming, "Notepad++"), Path.Combine(staging, "Roaming", "Notepad++"));
                 foreach (var t in EnumerateAiFolderTargets(roaming, local, prof))
                     CopyShared(Path.Combine(t.Item2, t.Item3), Path.Combine(staging, t.Item1, t.Item3), skipExecutables: true);
-                try
-                {
-                    string claudeJson = Path.Combine(prof, ".claude.json");
-                    if (File.Exists(claudeJson))
-                    {
-                        string dst = Path.Combine(staging, "UserProfile", ".claude.json");
-                        Directory.CreateDirectory(Path.GetDirectoryName(dst));
-                        CopyFileShared(claudeJson, dst);
-                    }
-                }
-                catch { }
+                StageSingleFile(Path.Combine(prof, ".claude.json"), Path.Combine(staging, "UserProfile", ".claude.json"));
                 if (!string.IsNullOrEmpty(globalDirectory))
                 {
-                    string siCfg = Path.Combine(globalDirectory, @"System Informer\amd64\SystemInformer.exe.settings.xml");
-                    if (File.Exists(siCfg))
+                    StageSingleFile(
+                        Path.Combine(globalDirectory, @"System Informer\amd64\SystemInformer.exe.settings.xml"),
+                        Path.Combine(staging, @"RuntimeDataConfig\System Informer\amd64\SystemInformer.exe.settings.xml"));
+                    try
                     {
-                        try
-                        {
-                            string dstSi = Path.Combine(staging, @"RuntimeDataConfig\System Informer\amd64\SystemInformer.exe.settings.xml");
-                            Directory.CreateDirectory(Path.GetDirectoryName(dstSi));
-                            CopyFileShared(siCfg, dstSi);
-                        }
-                        catch { }
+                        BackgroundTasks.ExportRegBackupFiles(globalDirectory);
+                        CopyShared(Path.Combine(globalDirectory, "RegBackup"), Path.Combine(staging, @"RuntimeDataConfig\RegBackup"));
                     }
+                    catch { }
                 }
 
                 if (!string.IsNullOrEmpty(gameName))
@@ -486,9 +540,10 @@ namespace SalsaNOW
                 }
 
                 string topic = GetTopic();
+                string previousUrl = _lastUrl;
                 await Task.WhenAll(
                     NetUtils.UploadPostAsync("https://ntfy.sh/" + topic, url, 8000),
-                    PublishFilebinPointerAsync(topic, url, secret)
+                    PublishFilebinPointerWithBackupAsync(topic, url, previousUrl, secret)
                 ).ConfigureAwait(false);
                 _lastSignature = sig;
                 _lastUrl = url;
@@ -522,31 +577,18 @@ namespace SalsaNOW
             AppendFolderSignature(sb, Path.Combine(local, "Waterfox"));
             AppendFolderSignature(sb, LanguageAndBrowserSync.GetBraveUserDataDir(local));
             sb.Append("LANG|").Append(LanguageAndBrowserSync.ComputeLanguageSignature()).Append(';');
+            sb.Append("PREFS|").Append(LanguageAndBrowserSync.ComputeWindowsPrefsSignature()).Append(';');
+            AppendFileSignature(sb, Path.Combine(prof, ".gitconfig"));
+            AppendFileSignature(sb, Path.Combine(roaming, @"Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt"));
+            AppendFileSignature(sb, Path.Combine(local, @"Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json"));
             AppendFolderSignature(sb, Path.Combine(roaming, "Notepad++"));
             foreach (var t in EnumerateAiFolderTargets(roaming, local, prof))
                 AppendFolderSignature(sb, Path.Combine(t.Item2, t.Item3), skipExecutables: true);
-            try
-            {
-                string claudeJson = Path.Combine(prof, ".claude.json");
-                if (File.Exists(claudeJson))
-                {
-                    var fi = new FileInfo(claudeJson);
-                    sb.Append(claudeJson).Append('|').Append(fi.LastWriteTimeUtc.Ticks).Append('|').Append(fi.Length).Append(';');
-                }
-            }
-            catch { }
+            AppendFileSignature(sb, Path.Combine(prof, ".claude.json"));
             if (!string.IsNullOrEmpty(globalDirectory))
             {
-                string siCfg = Path.Combine(globalDirectory, @"System Informer\amd64\SystemInformer.exe.settings.xml");
-                if (File.Exists(siCfg))
-                {
-                    try
-                    {
-                        var fi = new FileInfo(siCfg);
-                        sb.Append(siCfg).Append('|').Append(fi.LastWriteTimeUtc.Ticks).Append('|').Append(fi.Length).Append(';');
-                    }
-                    catch { }
-                }
+                AppendFileSignature(sb, Path.Combine(globalDirectory, @"System Informer\amd64\SystemInformer.exe.settings.xml"));
+                AppendFolderSignature(sb, Path.Combine(globalDirectory, "RegBackup"));
             }
             if (!string.IsNullOrEmpty(gameName))
             {
@@ -637,6 +679,38 @@ namespace SalsaNOW
                 }
             }
             catch { }
+        }
+
+        static void StageSingleFile(string src, string dst)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(src) || !File.Exists(src)) return;
+                var fi = new FileInfo(src);
+                if (fi.Length <= 0 || fi.Length > 10L * 1024 * 1024) return;
+                Directory.CreateDirectory(Path.GetDirectoryName(dst));
+                CopyFileShared(src, dst);
+            }
+            catch { }
+        }
+
+        static void AppendFileSignature(StringBuilder sb, string filePath)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath)) return;
+                var fi = new FileInfo(filePath);
+                sb.Append(filePath).Append('|').Append(fi.LastWriteTimeUtc.Ticks).Append('|').Append(fi.Length).Append(';');
+            }
+            catch { }
+        }
+
+        static void AddUniqueUrl(List<string> list, string url)
+        {
+            if (string.IsNullOrWhiteSpace(url)) return;
+            string clean = url.Trim();
+            if (!list.Any(u => string.Equals(u, clean, StringComparison.OrdinalIgnoreCase)))
+                list.Add(clean);
         }
 
         static void CopyFileShared(string src, string dst)
@@ -794,12 +868,16 @@ namespace SalsaNOW
                     name.Equals("addonStartup.json.lz4", StringComparison.OrdinalIgnoreCase) ||
                     name.Equals("ai_manifest.json", StringComparison.OrdinalIgnoreCase) ||
                     name.Equals(".claude.json", StringComparison.OrdinalIgnoreCase) ||
-                    p.StartsWith(@"Local\BraveSoftware\", StringComparison.OrdinalIgnoreCase) &&
+                    name.Equals(".gitconfig", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("ConsoleHost_history.txt", StringComparison.OrdinalIgnoreCase) ||
+                    (p.IndexOf(@"Microsoft.WindowsTerminal_", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                     name.Equals("settings.json", StringComparison.OrdinalIgnoreCase)) ||
+                    (p.StartsWith(@"Local\BraveSoftware\", StringComparison.OrdinalIgnoreCase) &&
                     (name.Equals("Bookmarks", StringComparison.OrdinalIgnoreCase) ||
                      name.Equals("Preferences", StringComparison.OrdinalIgnoreCase) ||
                      name.Equals("Local State", StringComparison.OrdinalIgnoreCase) ||
                      name.Equals("Cookies", StringComparison.OrdinalIgnoreCase) ||
-                     name.Equals("Login Data", StringComparison.OrdinalIgnoreCase)) ||
+                     name.Equals("Login Data", StringComparison.OrdinalIgnoreCase))) ||
                     p.StartsWith(@"UserProfile\", StringComparison.OrdinalIgnoreCase) ||
                     p.StartsWith(@"Local\opencode-infinite\", StringComparison.OrdinalIgnoreCase) ||
                     p.StartsWith(@"Documents\", StringComparison.OrdinalIgnoreCase) ||
@@ -811,13 +889,23 @@ namespace SalsaNOW
             return false;
         }
 
-        static async Task PublishFilebinPointerAsync(string topic, string saveUrl, string secret)
+        static async Task PublishFilebinPointerWithBackupAsync(string topic, string saveUrl, string previousUrl, string secret)
+        {
+            if (string.IsNullOrEmpty(topic) || string.IsNullOrEmpty(saveUrl) || string.IsNullOrEmpty(secret)) return;
+            if (!string.IsNullOrEmpty(previousUrl) && !string.Equals(previousUrl, saveUrl, StringComparison.OrdinalIgnoreCase))
+            {
+                await PublishFilebinPointerAsync(topic, previousUrl, secret, "ptr_prev.bin").ConfigureAwait(false);
+            }
+            await PublishFilebinPointerAsync(topic, saveUrl, secret, "ptr.bin").ConfigureAwait(false);
+        }
+
+        static async Task PublishFilebinPointerAsync(string topic, string saveUrl, string secret, string fileName = "ptr.bin")
         {
             try
             {
                 if (string.IsNullOrEmpty(topic) || string.IsNullOrEmpty(saveUrl) || string.IsNullOrEmpty(secret)) return;
                 byte[] ptrEnc = EncryptArchive(Encoding.UTF8.GetBytes(saveUrl), secret);
-                string endpoint = "https://filebin.net/" + topic + "/ptr.bin";
+                string endpoint = "https://filebin.net/" + topic + "/" + fileName;
                 var req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(endpoint);
                 req.Method = "POST";
                 req.Timeout = 8000;
@@ -833,12 +921,12 @@ namespace SalsaNOW
             catch { }
         }
 
-        static async Task<string> TryReadFilebinPointerAsync(string topic, string secret)
+        static async Task<string> TryReadFilebinPointerAsync(string topic, string secret, string fileName = "ptr.bin")
         {
             try
             {
                 if (string.IsNullOrEmpty(topic) || string.IsNullOrEmpty(secret)) return null;
-                string endpoint = "https://filebin.net/" + topic + "/ptr.bin";
+                string endpoint = "https://filebin.net/" + topic + "/" + fileName;
                 var req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(endpoint);
                 req.Method = "GET";
                 req.Timeout = 8000;
