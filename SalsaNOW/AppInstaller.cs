@@ -101,6 +101,8 @@ namespace SalsaNOW
 
             if (apps.Count == 0) return;
 
+            int completedCount = 0;
+            int totalCount = apps.Count;
             var tasks = apps.Select(app => Task.Run(async () =>
             {
                 try
@@ -119,7 +121,11 @@ namespace SalsaNOW
                         {
                             SalsaLogger.Info("Downloading " + app.name + "...");
                             string tmp = appExePath + ".download";
-                            await NetUtils.DownloadFileAsync(app.url, tmp, 120000);
+                            await NetUtils.DownloadFileAsync(app.url, tmp, 120000, 3, CancellationToken.None, (read, total) =>
+                            {
+                                if (ConsoleUi.IsActive)
+                                    ConsoleUi.ReportDownloadBytes("Descargando " + app.name, read, total);
+                            });
                             VerifyDownloadedSize(tmp, app.name);
                             if (File.Exists(appExePath)) File.Delete(appExePath);
                             File.Move(tmp, appExePath);
@@ -149,8 +155,14 @@ namespace SalsaNOW
                             string archPath = appDir + ext;
                             try
                             {
-                                await NetUtils.DownloadFileAsync(app.url, archPath, 180000);
+                                await NetUtils.DownloadFileAsync(app.url, archPath, 180000, 3, CancellationToken.None, (read, total) =>
+                                {
+                                    if (ConsoleUi.IsActive && (string.Equals(app.name, "Waterfox", StringComparison.OrdinalIgnoreCase) || total > 5 * 1024 * 1024))
+                                        ConsoleUi.ReportDownloadBytes("Descargando " + app.name, read, total);
+                                });
                                 VerifyDownloadedSize(archPath, app.name);
+                                if (ConsoleUi.IsActive)
+                                    ConsoleUi.SetActiveProgress(null, "Extrayendo " + app.name + "...", null);
                                 if (isZip)
                                 {
                                     ZipFile.ExtractToDirectory(archPath, appDir);
@@ -198,6 +210,12 @@ namespace SalsaNOW
                     }
                 }
                 catch (Exception ex) { SalsaLogger.Error(app.name + " install failed: " + NetUtils.DescribeError(ex)); }
+                finally
+                {
+                    int done = Interlocked.Increment(ref completedCount);
+                    if (ConsoleUi.IsActive)
+                        ConsoleUi.UpdateStep("apps", UiStepState.Active, detail: string.Format("{0}/{1} completadas ({2})", done, totalCount, app.name));
+                }
             })).ToList();
 
             await Task.WhenAll(tasks);
@@ -440,6 +458,26 @@ namespace SalsaNOW
                 {
                     Directory.CreateDirectory(programsDir);
                     CreateShortcut(name, Path.Combine(programsDir, name + ".lnk"), target, workDir, arguments);
+                }
+            }
+            catch { }
+        }
+
+        internal static void DeleteAppShortcuts(string name)
+        {
+            try
+            {
+                string desktopPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Desktop), name + ".lnk");
+                if (File.Exists(desktopPath)) File.Delete(desktopPath);
+            }
+            catch { }
+            try
+            {
+                string programsDir = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
+                if (!string.IsNullOrEmpty(programsDir))
+                {
+                    string startPath = Path.Combine(programsDir, name + ".lnk");
+                    if (File.Exists(startPath)) File.Delete(startPath);
                 }
             }
             catch { }

@@ -1033,23 +1033,39 @@ namespace SalsaNOW
             }
         }
 
-        public static async Task DownloadFileAsync(string url, string destinationPath, int timeoutMs = 60000, int maxAttempts = 3)
+        public static Task DownloadFileAsync(string url, string destinationPath, int timeoutMs = 60000, int maxAttempts = 3)
+        {
+            return DownloadFileAsync(url, destinationPath, timeoutMs, maxAttempts, CancellationToken.None, null);
+        }
+
+        public static async Task DownloadFileAsync(string url, string destinationPath, int timeoutMs, int maxAttempts, CancellationToken token, Action<long, long> onProgress = null)
         {
             Exception last = null;
             for (int attempt = 1; attempt <= maxAttempts; attempt++)
             {
+                token.ThrowIfCancellationRequested();
                 try
                 {
                     using (var fs = new FileStream(destinationPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, true))
                     {
-                        await DownloadToStreamAsync(url, fs, timeoutMs).ConfigureAwait(false);
+                        await DownloadToStreamAsync(url, fs, timeoutMs, token, onProgress).ConfigureAwait(false);
                     }
                     return;
+                }
+                catch (OperationCanceledException)
+                {
+                    try { if (File.Exists(destinationPath)) File.Delete(destinationPath); } catch { }
+                    throw;
+                }
+                catch (Exception ex) when (token.IsCancellationRequested)
+                {
+                    try { if (File.Exists(destinationPath)) File.Delete(destinationPath); } catch { }
+                    throw new OperationCanceledException("Descarga cancelada.", ex, token);
                 }
                 catch (Exception ex) when (attempt < maxAttempts)
                 {
                     last = ex;
-                    await Task.Delay(700 * attempt).ConfigureAwait(false);
+                    await Task.Delay(700 * attempt, token).ConfigureAwait(false);
                 }
             }
             if (last != null) throw last;
@@ -1154,11 +1170,12 @@ namespace SalsaNOW
             }
         }
 
-        private static async Task DownloadToStreamAsync(string url, Stream destination, int timeoutMs)
+        private static async Task DownloadToStreamAsync(string url, Stream destination, int timeoutMs, CancellationToken token = default(CancellationToken), Action<long, long> onProgress = null)
         {
             string currentUrl = url;
             for (int hop = 0; hop < 6; hop++)
             {
+                token.ThrowIfCancellationRequested();
                 Uri uri = new Uri(currentUrl);
                 string connectUrl = currentUrl;
                 string hostHeader = null;
@@ -1187,26 +1204,41 @@ namespace SalsaNOW
                 if (!string.IsNullOrEmpty(hostHeader))
                     req.Host = hostHeader;
 
-                using (var cts = new CancellationTokenSource(timeoutMs))
-                using (cts.Token.Register(() => { try { req.Abort(); } catch { } }))
-                using (var resp = (HttpWebResponse)(await req.GetResponseAsync().ConfigureAwait(false)))
+                using (var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(token))
                 {
-                    int code = (int)resp.StatusCode;
-                    if (code >= 300 && code < 400)
+                    linkedCts.CancelAfter(timeoutMs);
+                    using (linkedCts.Token.Register(() => { try { req.Abort(); } catch { } }))
+                    using (var resp = (HttpWebResponse)(await req.GetResponseAsync().ConfigureAwait(false)))
                     {
-                        string loc = resp.Headers["Location"];
-                        if (string.IsNullOrWhiteSpace(loc))
-                            throw new WebException("Redirect without Location header.");
-                        currentUrl = new Uri(uri, loc).AbsoluteUri;
-                        continue;
-                    }
+                        int code = (int)resp.StatusCode;
+                        if (code >= 300 && code < 400)
+                        {
+                            string loc = resp.Headers["Location"];
+                            if (string.IsNullOrWhiteSpace(loc))
+                                throw new WebException("Redirect without Location header.");
+                            currentUrl = new Uri(uri, loc).AbsoluteUri;
+                            continue;
+                        }
 
-                    using (var rs = resp.GetResponseStream())
-                    {
-                        if (rs != null)
-                            await rs.CopyToAsync(destination, 81920, cts.Token).ConfigureAwait(false);
+                        long totalBytes = resp.ContentLength;
+                        onProgress?.Invoke(0, totalBytes);
+                        using (var rs = resp.GetResponseStream())
+                        {
+                            if (rs != null)
+                            {
+                                byte[] buffer = new byte[65536];
+                                long readTotal = 0;
+                                int n;
+                                while ((n = await rs.ReadAsync(buffer, 0, buffer.Length, linkedCts.Token).ConfigureAwait(false)) > 0)
+                                {
+                                    await destination.WriteAsync(buffer, 0, n, linkedCts.Token).ConfigureAwait(false);
+                                    readTotal += n;
+                                    onProgress?.Invoke(readTotal, totalBytes);
+                                }
+                            }
+                        }
+                        return;
                     }
-                    return;
                 }
             }
 

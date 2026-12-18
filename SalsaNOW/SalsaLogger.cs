@@ -14,6 +14,8 @@ namespace SalsaNOW
         private static bool _diskLoggingEnabled = false;
         private static readonly object _lock = new object();
         private static readonly Queue<string> _ringBuffer = new Queue<string>(200);
+        internal static volatile bool SuppressConsoleOutput = false;
+        internal static Action<string> LiveSink = null;
 
         public static void Initialize(string globalDirectory, bool writeToDisk)
         {
@@ -34,14 +36,18 @@ namespace SalsaNOW
 
         private static void Write(string prefix, string message, ConsoleColor color)
         {
-            try
+            if (!SuppressConsoleOutput)
             {
-                var original = Console.ForegroundColor;
-                Console.ForegroundColor = color;
-                Console.WriteLine(prefix + " " + message);
-                Console.ForegroundColor = original;
+                try
+                {
+                    var original = Console.ForegroundColor;
+                    Console.ForegroundColor = color;
+                    Console.WriteLine(prefix + " " + message);
+                    Console.ForegroundColor = original;
+                }
+                catch { }
             }
-            catch { }
+            try { LiveSink?.Invoke(prefix + " " + message); } catch { }
 
             string line = "[" + DateTime.Now.ToString("HH:mm:ss") + "] " + prefix + " " + message;
             lock (_lock)

@@ -50,6 +50,8 @@ namespace SalsaNOW
         private static bool listAis = false;
         private static string installAiId = null;
         private static string uninstallAiId = null;
+        private static string purgeAiId = null;
+        private static bool skipConsoleUi = false;
         private static bool selfTest = false;
         private static bool showHelp = false;
         private static string diagHookUrl = null;
@@ -121,6 +123,8 @@ namespace SalsaNOW
                 else if (a == "--list-ais") listAis = true;
                 else if (a == "--install-ai" && i + 1 < args.Length) { installAiId = args[++i]; flags.Add(installAiId); }
                 else if (a == "--uninstall-ai" && i + 1 < args.Length) { uninstallAiId = args[++i]; flags.Add(uninstallAiId); }
+                else if (a == "--purge-ai" && i + 1 < args.Length) { purgeAiId = args[++i]; flags.Add(purgeAiId); }
+                else if (a == "--no-ui") skipConsoleUi = true;
                 else if (a == "--self-test") selfTest = true;
                 else if (a == "--help" || a == "-h" || a == "/?") showHelp = true;
                 else if (a == "--diag-hook" && i + 1 < args.Length) { diagHookUrl = args[++i]; }
@@ -138,7 +142,12 @@ namespace SalsaNOW
             if (selfTest)
                 return RunSelfTest();
 
-            if (!keepConsole && !snapshotNow && !listAis && string.IsNullOrEmpty(installAiId) && string.IsNullOrEmpty(uninstallAiId))
+            bool isCliCommand = showHelp || selfTest || snapshotNow || listAis
+                || !string.IsNullOrEmpty(installAiId)
+                || !string.IsNullOrEmpty(uninstallAiId)
+                || !string.IsNullOrEmpty(purgeAiId);
+
+            if (!keepConsole && !isCliCommand && (diagOnly || skipConsoleUi))
             {
                 try { NativeMethods.ShowWindow(NativeMethods.GetConsoleWindow(), NativeMethods.SW_HIDE); } catch { }
             }
@@ -158,7 +167,7 @@ namespace SalsaNOW
                 globalDirectory = ResolveGlobalDirectory();
                 Directory.CreateDirectory(globalDirectory);
                 SalsaLogger.Initialize(globalDirectory, writeDiskLog);
-                bool ok = await AiManager.InstallAiAsync(installAiId, globalDirectory, recordInManifest: true, triggerSync: true, exeLoc: exeLoc, token: cts.Token);
+                bool ok = await AiManager.InstallSingleAiWithUiAsync(installAiId, globalDirectory, exeLoc, cts.Token);
                 return ok ? 0 : 1;
             }
 
@@ -178,6 +187,23 @@ namespace SalsaNOW
                     catch (Exception ex) { Console.WriteLine("[!] DataSync upload aviso: " + ex.Message); }
                 }
                 return 0;
+            }
+
+            if (!string.IsNullOrEmpty(purgeAiId))
+            {
+                globalDirectory = ResolveGlobalDirectory();
+                Directory.CreateDirectory(globalDirectory);
+                SalsaLogger.Initialize(globalDirectory, writeDiskLog);
+                bool purged = AiManager.PurgeAiData(purgeAiId, globalDirectory);
+                Console.WriteLine(purged
+                    ? "[+] Datos, archivos y auto-reinstalacion eliminados para: " + purgeAiId
+                    : "[!] ID de IA invalido para borrado: " + purgeAiId);
+                if (purged && DataSync.HasSecretConfigured())
+                {
+                    try { await DataSync.UploadNowAsync(globalDirectory, exeLoc, cts.Token, 60000); }
+                    catch (Exception ex) { Console.WriteLine("[!] DataSync upload aviso: " + ex.Message); }
+                }
+                return purged ? 0 : 1;
             }
 
             if (snapshotNow)
@@ -235,56 +261,109 @@ namespace SalsaNOW
             if (!diagOnly && optimizeGpu)
                 NvidiaManager.TrySetPreferMaxPerformance();
 
-            Task preUploadTask = (!skipDiag && preReport != null)
-                ? DiagCollector.UploadReportAsync(globalDirectory, preReport, sw.ElapsedMilliseconds, autoUploadDiag, "pre", diagHookUrl)
-                : Task.CompletedTask;
-
-            Task prepTask = !diagOnly
-                ? BackgroundTasks.PrepareBoosteroidAsync(
-                    cts.Token,
-                    suspendVmAgents,
-                    setWallpaper,
-                    runCleanup: enableCleanup,
-                    closeHandles: !noHandleClose,
-                    resetExplorer: !skipExplorerReset,
-                    darkTheme: enableDarkTheme,
-                    globalDirectory: globalDirectory)
-                : Task.CompletedTask;
-
-            Task appsTask = (!diagOnly && !skipApps)
-                ? InstallAppsSafeAsync()
-                : Task.CompletedTask;
-
-            Task openShellPrepTask = (!diagOnly && enableStartMenu)
-                ? AppInstaller.PrepareOpenShellAsync(globalDirectory)
-                : Task.CompletedTask;
-
-            await Task.WhenAll(prepTask, appsTask, preUploadTask, openShellPrepTask);
-            sw.Stop();
-
-            if (!diagOnly && enableStartMenu)
+            bool useLoadingUi = !diagOnly && !skipConsoleUi && ConsoleUi.IsInteractiveConsole();
+            if (useLoadingUi)
             {
-                AppInstaller.EnsureOpenShellRunning(globalDirectory);
-                if (!exitAfterSetup)
-                    AppInstaller.StartOpenShellWatch(globalDirectory, cts.Token);
-            }
-
-            if (!diagOnly && enableSaveSync)
-            {
-                try
+                ConsoleUi.StartPipeline(new[]
                 {
-                    if (DataSync.HasSecretConfigured())
-                        SalsaLogger.Info("DataSync: restore starting (account=" + DataSync.GetSteamAccountId() + ")");
-                    await DataSync.RestoreAsync(globalDirectory, exeLoc, cts.Token);
-                }
-                catch (Exception ex) { SalsaLogger.Warn("DataSync restore failed: " + ex.Message); }
+                    new UiStepItem { Id = "env", Title = "Preparar entorno VM, DNS y bloqueo de sesion", State = UiStepState.Active },
+                    new UiStepItem { Id = "apps", Title = skipApps ? "Apps base (omitido)" : "Instalar apps base (Waterfox, 7-Zip, CloudStore...)", State = skipApps ? UiStepState.Skipped : UiStepState.Active },
+                    new UiStepItem { Id = "sync", Title = enableSaveSync ? "Restaurar cuentas, cookies y manifiesto (DataSync)" : "DataSync (desactivado)", State = enableSaveSync ? UiStepState.Pending : UiStepState.Skipped },
+                    new UiStepItem { Id = "ai", Title = skipAiRestore ? "Auto-reinstalacion de IAs (--no-ai-restore)" : "IAs guardadas (fase cancelable)", State = skipAiRestore ? UiStepState.Skipped : UiStepState.Pending }
+                }, cts.Token);
             }
 
-            if (!diagOnly)
+            try
             {
-                AiManager.WriteInstallerBat(exeLoc, globalDirectory);
-                if (!exitAfterSetup && !skipAiRestore)
-                    AiManager.StartAutoRestoreBackground(globalDirectory, exeLoc, cts.Token);
+                Task preUploadTask = (!skipDiag && preReport != null)
+                    ? DiagCollector.UploadReportAsync(globalDirectory, preReport, sw.ElapsedMilliseconds, autoUploadDiag, "pre", diagHookUrl)
+                    : Task.CompletedTask;
+
+                Task envGroupTask = !diagOnly
+                    ? Task.Run(async () =>
+                    {
+                        var envSw = Stopwatch.StartNew();
+                        await BackgroundTasks.PrepareBoosteroidAsync(
+                            cts.Token,
+                            suspendVmAgents,
+                            setWallpaper,
+                            runCleanup: enableCleanup,
+                            closeHandles: !noHandleClose,
+                            resetExplorer: !skipExplorerReset,
+                            darkTheme: enableDarkTheme,
+                            globalDirectory: globalDirectory).ConfigureAwait(false);
+                        if (enableStartMenu)
+                            await AppInstaller.PrepareOpenShellAsync(globalDirectory).ConfigureAwait(false);
+                        envSw.Stop();
+                        if (useLoadingUi)
+                            ConsoleUi.UpdateStep("env", UiStepState.Done, "Entorno VM, DNS y bloqueo de sesion", null, envSw.Elapsed.TotalSeconds);
+                    })
+                    : Task.CompletedTask;
+
+                Task appsTask = (!diagOnly && !skipApps)
+                    ? Task.Run(async () =>
+                    {
+                        var appsSw = Stopwatch.StartNew();
+                        await InstallAppsSafeAsync().ConfigureAwait(false);
+                        appsSw.Stop();
+                        if (useLoadingUi)
+                            ConsoleUi.UpdateStep("apps", UiStepState.Done, "Apps base instaladas (Waterfox, utilidades)", "", appsSw.Elapsed.TotalSeconds);
+                    })
+                    : Task.CompletedTask;
+
+                await Task.WhenAll(envGroupTask, appsTask, preUploadTask);
+                sw.Stop();
+
+                if (!diagOnly && enableStartMenu)
+                {
+                    AppInstaller.EnsureOpenShellRunning(globalDirectory);
+                    if (!exitAfterSetup)
+                        AppInstaller.StartOpenShellWatch(globalDirectory, cts.Token);
+                }
+
+                if (!diagOnly && enableSaveSync)
+                {
+                    var syncSw = Stopwatch.StartNew();
+                    if (useLoadingUi)
+                    {
+                        ConsoleUi.UpdateStep("sync", UiStepState.Active, "Restaurando cuentas, cookies y manifiesto...", "Conectando con DataSync...");
+                        ConsoleUi.SetActiveProgress("Restaurando sesion guardada (DataSync)", "Cookies de Waterfox, chats y manifiesto de IAs...", null);
+                    }
+                    try
+                    {
+                        if (DataSync.HasSecretConfigured())
+                            SalsaLogger.Info("DataSync: restore starting (account=" + DataSync.GetSteamAccountId() + ")");
+                        await DataSync.RestoreAsync(globalDirectory, exeLoc, cts.Token);
+                        if (useLoadingUi)
+                            ConsoleUi.UpdateStep("sync", UiStepState.Done, "Cuentas, cookies y manifiesto restaurados", "", syncSw.Elapsed.TotalSeconds);
+                    }
+                    catch (Exception ex)
+                    {
+                        SalsaLogger.Warn("DataSync restore failed: " + ex.Message);
+                        if (useLoadingUi)
+                            ConsoleUi.UpdateStep("sync", UiStepState.Failed, "DataSync restore aviso", ex.Message, syncSw.Elapsed.TotalSeconds);
+                    }
+                }
+
+                if (!diagOnly)
+                {
+                    AiManager.WriteInstallerBat(exeLoc, globalDirectory);
+                    if (!exitAfterSetup && !skipAiRestore)
+                    {
+                        if (useLoadingUi)
+                            await AiManager.RestoreSavedAisWithUiAsync(globalDirectory, exeLoc, cts.Token);
+                        else
+                            AiManager.StartAutoRestoreBackground(globalDirectory, exeLoc, cts.Token);
+                    }
+                }
+
+                if (useLoadingUi)
+                    ConsoleUi.CompletePipelineAndClose("Entorno Boosteroid listo", keepConsole);
+            }
+            finally
+            {
+                if (useLoadingUi && ConsoleUi.IsActive)
+                    ConsoleUi.StopPipeline(hideConsoleWhenDone: !keepConsole);
             }
 
             WriteTestSuiteLaunchers(exeLoc);
@@ -537,7 +616,9 @@ namespace SalsaNOW
             Console.WriteLine("  --list-ais         Lista el estado del catalogo de IAs y auto-reinstalacion");
             Console.WriteLine("  --install-ai <id>  Instala una IA portable y la marca para auto-reinstalacion");
             Console.WriteLine("  --uninstall-ai <i> Desmarca una IA de la auto-reinstalacion");
-            Console.WriteLine("  --no-ai-restore    No auto-reinstala IAs previas en segundo plano al iniciar");
+            Console.WriteLine("  --purge-ai <i|all> Borra datos, sesiones, archivos y manifiesto de la IA");
+            Console.WriteLine("  --no-ai-restore    No auto-reinstala IAs previas al iniciar");
+            Console.WriteLine("  --no-ui            Omite la pantalla de carga CLI animada al iniciar");
             Console.WriteLine("  --keep-console     Mantiene visible la ventana de consola");
             Console.WriteLine("  --log              Guarda runtime.log en RuntimeData");
             Console.WriteLine("  --open-browser     Abre Waterfox al finalizar la instalacion");
@@ -681,7 +762,37 @@ namespace SalsaNOW
                 if (!DataSync.ShouldIncludeSyncPath(aiStageDir, Path.Combine(aiStageDir, "auth.json"), false, skipExecutables: true))
                     throw new Exception("DataSync rejected auth.json under AI root");
 
-                Console.WriteLine("[PASS] Self-test completed successfully (DNS, TLS, Taskbar, SizeGuard, OpenShellXml, CloudStoreEnv, Diag, EmbeddedApps, SessionLock, DataSyncCrypto, AiSync).");
+                string tmpAiGlobal = Path.Combine(tempDir, "ai_global");
+                string tmpProf = Path.Combine(tempDir, "ai_prof");
+                string tmpRoam = Path.Combine(tempDir, "ai_roam");
+                string tmpLocal = Path.Combine(tempDir, "ai_local");
+                Directory.CreateDirectory(Path.Combine(tmpAiGlobal, @"AI\NodeJS\npm-global"));
+                Directory.CreateDirectory(Path.Combine(tmpProf, ".claude"));
+                Directory.CreateDirectory(Path.Combine(tmpProf, ".gemini"));
+                File.WriteAllText(Path.Combine(tmpProf, ".claude.json"), "{\"ok\":true}");
+                File.WriteAllText(Path.Combine(tmpProf, @".claude\session.json"), "{}");
+                File.WriteAllText(Path.Combine(tmpAiGlobal, @"AI\NodeJS\npm-global\claude.cmd"), "@echo off");
+                AiManager.RecordInstalledAi("claude", aiManifestTmp);
+                AiManager.RecordInstalledAi("gemini", aiManifestTmp);
+                if (!AiManager.PurgeAiData("claude", tmpAiGlobal, aiManifestTmp, skipShortcutsAndUserEnv: true, userProfileOverride: tmpProf, roamingOverride: tmpRoam, localOverride: tmpLocal))
+                    throw new Exception("AiManager.PurgeAiData(claude) returned false");
+                if (Directory.Exists(Path.Combine(tmpProf, ".claude")) || File.Exists(Path.Combine(tmpProf, ".claude.json")) || File.Exists(Path.Combine(tmpAiGlobal, @"AI\NodeJS\npm-global\claude.cmd")))
+                    throw new Exception("AiManager.PurgeAiData(claude) failed to remove Claude files");
+                if (!Directory.Exists(Path.Combine(tmpProf, ".gemini")) || !AiManager.LoadManifest(aiManifestTmp).Contains("gemini"))
+                    throw new Exception("AiManager.PurgeAiData(claude) disturbed unrelated Gemini data");
+                if (!AiManager.PurgeAiData("all", tmpAiGlobal, aiManifestTmp, skipShortcutsAndUserEnv: true, userProfileOverride: tmpProf, roamingOverride: tmpRoam, localOverride: tmpLocal))
+                    throw new Exception("AiManager.PurgeAiData(all) failed");
+                if (Directory.Exists(Path.Combine(tmpProf, ".gemini")) || AiManager.LoadManifest(aiManifestTmp).Count != 0)
+                    throw new Exception("AiManager.PurgeAiData(all) left leftover AI files or manifest entries");
+
+                string smoothBar = ConsoleUi.BuildSmoothBar(0.5, 24);
+                string pulseBar = ConsoleUi.BuildPulseBar(24, 0.4);
+                string[] uiFrame = ConsoleUi.BuildFrameLines(0, false);
+                string plainRow1 = System.Text.RegularExpressions.Regex.Replace(uiFrame[1], @"\x1b\[[0-9;]*m", "");
+                if (string.IsNullOrEmpty(smoothBar) || !smoothBar.Contains("\x1b[38;2;") || string.IsNullOrEmpty(pulseBar) || uiFrame.Length < 6 || !plainRow1.Contains("RUNTIMEHOST"))
+                    throw new Exception("ConsoleUi ANSI rendering check failed");
+
+                Console.WriteLine("[PASS] Self-test completed successfully (DNS, TLS, Taskbar, SizeGuard, OpenShellXml, CloudStoreEnv, Diag, EmbeddedApps, SessionLock, DataSyncCrypto, AiSync, ConsoleUi).");
                 return 0;
             }
             catch (Exception ex)
