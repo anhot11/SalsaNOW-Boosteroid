@@ -46,6 +46,10 @@ namespace SalsaNOW
         private static bool optimizeGpu = false;
         private static bool openBrowser = false;
         private static bool snapshotNow = false;
+        private static bool skipAiRestore = false;
+        private static bool listAis = false;
+        private static string installAiId = null;
+        private static string uninstallAiId = null;
         private static bool selfTest = false;
         private static bool showHelp = false;
         private static string diagHookUrl = null;
@@ -113,6 +117,10 @@ namespace SalsaNOW
                 else if (a == "--optimize-gpu") optimizeGpu = true;
                 else if (a == "--open-browser") openBrowser = true;
                 else if (a == "--snapshot-now") snapshotNow = true;
+                else if (a == "--no-ai-restore") skipAiRestore = true;
+                else if (a == "--list-ais") listAis = true;
+                else if (a == "--install-ai" && i + 1 < args.Length) { installAiId = args[++i]; flags.Add(installAiId); }
+                else if (a == "--uninstall-ai" && i + 1 < args.Length) { uninstallAiId = args[++i]; flags.Add(uninstallAiId); }
                 else if (a == "--self-test") selfTest = true;
                 else if (a == "--help" || a == "-h" || a == "/?") showHelp = true;
                 else if (a == "--diag-hook" && i + 1 < args.Length) { diagHookUrl = args[++i]; }
@@ -130,7 +138,7 @@ namespace SalsaNOW
             if (selfTest)
                 return RunSelfTest();
 
-            if (!keepConsole && !snapshotNow)
+            if (!keepConsole && !snapshotNow && !listAis && string.IsNullOrEmpty(installAiId) && string.IsNullOrEmpty(uninstallAiId))
             {
                 try { NativeMethods.ShowWindow(NativeMethods.GetConsoleWindow(), NativeMethods.SW_HIDE); } catch { }
             }
@@ -138,6 +146,39 @@ namespace SalsaNOW
             NetUtils.ConfigureTls();
 
             string exeLoc = Assembly.GetExecutingAssembly().Location;
+
+            if (listAis)
+            {
+                AiManager.PrintCatalogStatus();
+                return 0;
+            }
+
+            if (!string.IsNullOrEmpty(installAiId))
+            {
+                globalDirectory = ResolveGlobalDirectory();
+                Directory.CreateDirectory(globalDirectory);
+                SalsaLogger.Initialize(globalDirectory, writeDiskLog);
+                bool ok = await AiManager.InstallAiAsync(installAiId, globalDirectory, recordInManifest: true, triggerSync: true, exeLoc: exeLoc, token: cts.Token);
+                return ok ? 0 : 1;
+            }
+
+            if (!string.IsNullOrEmpty(uninstallAiId))
+            {
+                globalDirectory = ResolveGlobalDirectory();
+                Directory.CreateDirectory(globalDirectory);
+                SalsaLogger.Initialize(globalDirectory, writeDiskLog);
+                string norm = AiManager.NormalizeId(uninstallAiId);
+                bool removed = AiManager.RemoveInstalledAi(norm);
+                Console.WriteLine(removed
+                    ? "[+] Eliminado de auto-reinstalacion: " + norm
+                    : "[!] No estaba marcado para auto-reinstalacion: " + uninstallAiId);
+                if (removed && DataSync.HasSecretConfigured())
+                {
+                    try { await DataSync.UploadNowAsync(globalDirectory, exeLoc, cts.Token, 60000); }
+                    catch (Exception ex) { Console.WriteLine("[!] DataSync upload aviso: " + ex.Message); }
+                }
+                return 0;
+            }
 
             if (snapshotNow)
             {
@@ -237,6 +278,13 @@ namespace SalsaNOW
                     await DataSync.RestoreAsync(globalDirectory, exeLoc, cts.Token);
                 }
                 catch (Exception ex) { SalsaLogger.Warn("DataSync restore failed: " + ex.Message); }
+            }
+
+            if (!diagOnly)
+            {
+                AiManager.WriteInstallerBat(exeLoc, globalDirectory);
+                if (!exitAfterSetup && !skipAiRestore)
+                    AiManager.StartAutoRestoreBackground(globalDirectory, exeLoc, cts.Token);
             }
 
             WriteTestSuiteLaunchers(exeLoc);
@@ -486,6 +534,10 @@ namespace SalsaNOW
             Console.WriteLine("  --help, -h         Muestra esta ayuda");
             Console.WriteLine("  --self-test        Ejecuta pruebas internas no destructivas");
             Console.WriteLine("  --snapshot-now     Sube un diagnostico inmediato y sale");
+            Console.WriteLine("  --list-ais         Lista el estado del catalogo de IAs y auto-reinstalacion");
+            Console.WriteLine("  --install-ai <id>  Instala una IA portable y la marca para auto-reinstalacion");
+            Console.WriteLine("  --uninstall-ai <i> Desmarca una IA de la auto-reinstalacion");
+            Console.WriteLine("  --no-ai-restore    No auto-reinstala IAs previas en segundo plano al iniciar");
             Console.WriteLine("  --keep-console     Mantiene visible la ventana de consola");
             Console.WriteLine("  --log              Guarda runtime.log en RuntimeData");
             Console.WriteLine("  --open-browser     Abre Waterfox al finalizar la instalacion");
@@ -609,7 +661,27 @@ namespace SalsaNOW
                 SessionLock.RunLoopbackSelfTest();
                 DataSync.RunCryptoSelfTest();
 
-                Console.WriteLine("[PASS] Self-test completed successfully (DNS, TLS, Taskbar, SizeGuard, OpenShellXml, CloudStoreEnv, Diag, EmbeddedApps, SessionLock, DataSyncCrypto).");
+                string aiManifestTmp = Path.Combine(tempDir, "ai_manifest.json");
+                AiManager.RecordInstalledAi("opencode", aiManifestTmp);
+                var loadedAis = AiManager.LoadManifest(aiManifestTmp);
+                if (!loadedAis.Contains("opencode-rune"))
+                    throw new Exception("AiManager manifest normalization failed for opencode");
+                if (!AiManager.RemoveInstalledAi("1", aiManifestTmp) || AiManager.LoadManifest(aiManifestTmp).Count != 0)
+                    throw new Exception("AiManager.RemoveInstalledAi failed");
+                string runeZip = AiManager.ParseRuneManifestZipUrl("targets:\r\n  win-x64:\r\n    url: https://gitlab.com/api/v4/projects/88367491/packages/generic/opencode-infinite/2.66.1/opencode-rune-win-x64.zip\r\n");
+                if (runeZip == null || !runeZip.EndsWith("/opencode-rune-win-x64.zip"))
+                    throw new Exception("AiManager.ParseRuneManifestZipUrl failed");
+
+                string aiStageDir = Path.Combine(tempDir, "ai_stage");
+                Directory.CreateDirectory(aiStageDir);
+                if (!DataSync.ShouldUploadStageFiles(new[] { @"Roaming\RuntimeHost\ai_manifest.json" }))
+                    throw new Exception("DataSync.ShouldUploadStageFiles rejected ai_manifest.json");
+                if (DataSync.ShouldIncludeSyncPath(aiStageDir, Path.Combine(aiStageDir, "opencode-cli.exe"), false, skipExecutables: true))
+                    throw new Exception("DataSync failed to skip .exe with skipExecutables=true");
+                if (!DataSync.ShouldIncludeSyncPath(aiStageDir, Path.Combine(aiStageDir, "auth.json"), false, skipExecutables: true))
+                    throw new Exception("DataSync rejected auth.json under AI root");
+
+                Console.WriteLine("[PASS] Self-test completed successfully (DNS, TLS, Taskbar, SizeGuard, OpenShellXml, CloudStoreEnv, Diag, EmbeddedApps, SessionLock, DataSyncCrypto, AiSync).");
                 return 0;
             }
             catch (Exception ex)

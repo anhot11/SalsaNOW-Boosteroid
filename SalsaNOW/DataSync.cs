@@ -31,7 +31,15 @@ namespace SalsaNOW
             "gpucache", "dawncache", "code cache", "cache", "jumpListCache",
             "safebrowsing", "datareporting", "waterfox-blocker", "gmp-gmpopenh264",
             "storage", "security_state", "bookmarkbackups", "weave",
-            "OfflineCache", "browser-extension-data"
+            "OfflineCache", "browser-extension-data",
+            "models", "hub", "tor", "warp", "wireproxy", "node_modules",
+            "ebwebview", "webview", "webview2", "service worker", "cachestorage",
+            "blob_storage", "debug", "file-history", "shell-snapshots", "sidecar"
+        };
+
+        private static readonly HashSet<string> ExcludedAiExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ".exe", ".dll", ".msi", ".zip", ".7z", ".tar", ".gz", ".gguf", ".safetensors", ".onnx", ".node"
         };
 
         private static readonly HashSet<string> ExcludedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -164,8 +172,28 @@ namespace SalsaNOW
             catch { return ""; }
         }
 
+        static string GetProfile() { return Environment.GetFolderPath(Environment.SpecialFolder.UserProfile); }
         static string GetRoaming() { return Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData); }
         static string GetLocal() { return Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData); }
+
+        private static IEnumerable<Tuple<string, string, string>> EnumerateAiFolderTargets(string roaming, string local, string prof)
+        {
+            yield return Tuple.Create("Roaming", roaming, @"RuntimeHost");
+            yield return Tuple.Create("UserProfile", prof, @".local\share\opencode");
+            yield return Tuple.Create("UserProfile", prof, @".config\opencode");
+            yield return Tuple.Create("Roaming", roaming, @"opencode");
+            yield return Tuple.Create("Local", local, @"opencode");
+            yield return Tuple.Create("Local", local, @"opencode-infinite");
+            yield return Tuple.Create("Roaming", roaming, @"OpenCode Rune");
+            yield return Tuple.Create("Local", local, @"OpenCode Rune");
+            yield return Tuple.Create("Roaming", roaming, @"OpenCode Infinite");
+            yield return Tuple.Create("Local", local, @"OpenCode Infinite");
+            yield return Tuple.Create("UserProfile", prof, @".claude");
+            yield return Tuple.Create("UserProfile", prof, @".gemini");
+            yield return Tuple.Create("UserProfile", prof, @".codex");
+            yield return Tuple.Create("UserProfile", prof, @".lmstudio");
+            yield return Tuple.Create("Roaming", roaming, @"LM Studio");
+        }
         static string GetDocuments() { return Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments); }
         static string GetSavedGames()
         {
@@ -242,12 +270,14 @@ namespace SalsaNOW
 
                 string roaming = GetRoaming();
                 string local = GetLocal();
+                string prof = GetProfile();
                 string docs = GetDocuments();
                 string savedGames = GetSavedGames();
                 string steamRoot = GetSteamRoot();
 
                 CopyOverwrite(Path.Combine(tempDir, "Roaming"), roaming);
                 CopyOverwrite(Path.Combine(tempDir, "Local"), local);
+                CopyOverwrite(Path.Combine(tempDir, "UserProfile"), prof);
                 CopyOverwrite(Path.Combine(tempDir, "Documents"), docs);
                 CopyOverwrite(Path.Combine(tempDir, "SavedGames"), savedGames);
                 CopyOverwrite(Path.Combine(tempDir, "SteamUserdata"), Path.Combine(steamRoot, "userdata", acct));
@@ -310,6 +340,7 @@ namespace SalsaNOW
                 Directory.CreateDirectory(staging);
                 string roaming = GetRoaming();
                 string local = GetLocal();
+                string prof = GetProfile();
                 string docs = GetDocuments();
                 string savedGames = GetSavedGames();
                 string steamRoot = GetSteamRoot();
@@ -319,6 +350,19 @@ namespace SalsaNOW
                 CopyShared(Path.Combine(roaming, "Waterfox"), Path.Combine(staging, "Roaming", "Waterfox"));
                 CopyShared(Path.Combine(local, "Waterfox"), Path.Combine(staging, "Local", "Waterfox"));
                 CopyShared(Path.Combine(roaming, "Notepad++"), Path.Combine(staging, "Roaming", "Notepad++"));
+                foreach (var t in EnumerateAiFolderTargets(roaming, local, prof))
+                    CopyShared(Path.Combine(t.Item2, t.Item3), Path.Combine(staging, t.Item1, t.Item3), skipExecutables: true);
+                try
+                {
+                    string claudeJson = Path.Combine(prof, ".claude.json");
+                    if (File.Exists(claudeJson))
+                    {
+                        string dst = Path.Combine(staging, "UserProfile", ".claude.json");
+                        Directory.CreateDirectory(Path.GetDirectoryName(dst));
+                        CopyFileShared(claudeJson, dst);
+                    }
+                }
+                catch { }
                 if (!string.IsNullOrEmpty(globalDirectory))
                 {
                     string siCfg = Path.Combine(globalDirectory, @"System Informer\amd64\SystemInformer.exe.settings.xml");
@@ -422,6 +466,7 @@ namespace SalsaNOW
             var sb = new StringBuilder();
             string roaming = GetRoaming();
             string local = GetLocal();
+            string prof = GetProfile();
             string docs = GetDocuments();
             string savedGames = GetSavedGames();
             string steamRoot = GetSteamRoot();
@@ -431,6 +476,18 @@ namespace SalsaNOW
             AppendFolderSignature(sb, Path.Combine(roaming, "Waterfox"));
             AppendFolderSignature(sb, Path.Combine(local, "Waterfox"));
             AppendFolderSignature(sb, Path.Combine(roaming, "Notepad++"));
+            foreach (var t in EnumerateAiFolderTargets(roaming, local, prof))
+                AppendFolderSignature(sb, Path.Combine(t.Item2, t.Item3), skipExecutables: true);
+            try
+            {
+                string claudeJson = Path.Combine(prof, ".claude.json");
+                if (File.Exists(claudeJson))
+                {
+                    var fi = new FileInfo(claudeJson);
+                    sb.Append(claudeJson).Append('|').Append(fi.LastWriteTimeUtc.Ticks).Append('|').Append(fi.Length).Append(';');
+                }
+            }
+            catch { }
             if (!string.IsNullOrEmpty(globalDirectory))
             {
                 string siCfg = Path.Combine(globalDirectory, @"System Informer\amd64\SystemInformer.exe.settings.xml");
@@ -457,13 +514,19 @@ namespace SalsaNOW
             return sb.ToString();
         }
 
-        internal static bool ShouldIncludeSyncPath(string rootDir, string fullPath, bool forSignature)
+        internal static bool ShouldIncludeSyncPath(string rootDir, string fullPath, bool forSignature, bool skipExecutables = false)
         {
             string name = Path.GetFileName(fullPath);
             if (string.IsNullOrEmpty(name) || ExcludedFiles.Contains(name)) return false;
             string low = name.ToLowerInvariant();
             if (forSignature && (low.EndsWith("-wal") || low.EndsWith("-shm") || low.EndsWith(".tmp")))
                 return false;
+            if (skipExecutables)
+            {
+                string ext = Path.GetExtension(low);
+                if (ExcludedAiExtensions.Contains(ext))
+                    return false;
+            }
             string rel = fullPath.Substring(rootDir.Length).TrimStart('\\', '/');
             string relDir = Path.GetDirectoryName(rel) ?? "";
             if (!string.IsNullOrEmpty(relDir) && relDir.Split('\\', '/').Any(part => ExcludedDirs.Contains(part)))
@@ -471,7 +534,7 @@ namespace SalsaNOW
             return true;
         }
 
-        static void AppendFolderSignature(StringBuilder sb, string dir)
+        static void AppendFolderSignature(StringBuilder sb, string dir, bool skipExecutables = false)
         {
             try
             {
@@ -479,13 +542,14 @@ namespace SalsaNOW
                 long maxTicks = 0;
                 long total = 0;
                 int count = 0;
+                long maxBytes = skipExecutables ? 10L * 1024 * 1024 : 25L * 1024 * 1024;
                 foreach (string f in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
                 {
                     try
                     {
-                        if (!ShouldIncludeSyncPath(dir, f, forSignature: true)) continue;
+                        if (!ShouldIncludeSyncPath(dir, f, forSignature: true, skipExecutables: skipExecutables)) continue;
                         var fi = new FileInfo(f);
-                        if (fi.Length > 25L * 1024 * 1024) continue;
+                        if (fi.Length > maxBytes) continue;
                         if (fi.LastWriteTimeUtc.Ticks > maxTicks) maxTicks = fi.LastWriteTimeUtc.Ticks;
                         total += fi.Length;
                         count++;
@@ -497,12 +561,13 @@ namespace SalsaNOW
             catch { }
         }
 
-        static void CopyShared(string src, string dst)
+        static void CopyShared(string src, string dst, bool skipExecutables = false)
         {
             try
             {
                 if (string.IsNullOrEmpty(src) || !Directory.Exists(src)) return;
                 Directory.CreateDirectory(dst);
+                long maxBytes = skipExecutables ? 10L * 1024 * 1024 : 25L * 1024 * 1024;
                 foreach (string dir in Directory.EnumerateDirectories(src, "*", SearchOption.AllDirectories))
                 {
                     string rel = dir.Substring(src.Length).TrimStart('\\', '/');
@@ -511,12 +576,12 @@ namespace SalsaNOW
                 }
                 foreach (string f in Directory.EnumerateFiles(src, "*", SearchOption.AllDirectories))
                 {
-                    if (!ShouldIncludeSyncPath(src, f, forSignature: false)) continue;
+                    if (!ShouldIncludeSyncPath(src, f, forSignature: false, skipExecutables: skipExecutables)) continue;
                     string rel = f.Substring(src.Length).TrimStart('\\', '/');
                     try
                     {
                         var fi = new FileInfo(f);
-                        if (fi.Length > 25L * 1024 * 1024) continue;
+                        if (fi.Length > maxBytes) continue;
                         string outPath = Path.Combine(dst, rel);
                         Directory.CreateDirectory(Path.GetDirectoryName(outPath));
                         CopyFileShared(f, outPath);
@@ -678,6 +743,10 @@ namespace SalsaNOW
                     name.Equals("places.sqlite", StringComparison.OrdinalIgnoreCase) ||
                     name.Equals("logins.db", StringComparison.OrdinalIgnoreCase) ||
                     name.Equals("prefs.js", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("ai_manifest.json", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals(".claude.json", StringComparison.OrdinalIgnoreCase) ||
+                    p.StartsWith(@"UserProfile\", StringComparison.OrdinalIgnoreCase) ||
+                    p.StartsWith(@"Local\opencode-infinite\", StringComparison.OrdinalIgnoreCase) ||
                     p.StartsWith(@"Documents\", StringComparison.OrdinalIgnoreCase) ||
                     p.StartsWith(@"SavedGames\", StringComparison.OrdinalIgnoreCase) ||
                     p.StartsWith(@"SteamUserdata\", StringComparison.OrdinalIgnoreCase) ||

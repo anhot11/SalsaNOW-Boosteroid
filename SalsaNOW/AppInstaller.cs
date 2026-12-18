@@ -429,7 +429,7 @@ namespace SalsaNOW
         private static readonly object OpenShellLock = new object();
 
         // Creates shortcuts both on Desktop and inside Start Menu Programs so Open-Shell lists installed apps.
-        private static void CreateAppShortcuts(string name, string target, string workDir, string arguments = null)
+        internal static void CreateAppShortcuts(string name, string target, string workDir, string arguments = null)
         {
             string desktopPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Desktop), name + ".lnk");
             CreateShortcut(name, desktopPath, target, workDir, arguments);
