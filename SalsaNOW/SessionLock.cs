@@ -1152,6 +1152,8 @@ namespace SalsaNOW
                 }
                 string cfail = "SessionLock keepalive FAILED [captured-main] -> HTTP " + ccode + " " + Truncate(cbody, 200);
                 CaptureLog(cfail);
+                if (ccode == 404 || (!string.IsNullOrEmpty(cbody) && cbody.IndexOf("VM not found", StringComparison.OrdinalIgnoreCase) >= 0))
+                    Program.TriggerUrgentDataSync("keepalive-404");
                 // Fall through to the other variants; the captured request may be stale.
             }
 
@@ -1174,6 +1176,8 @@ namespace SalsaNOW
                 SalsaLogger.Warn(fail);
                 TimelineMonitor.Record(fail);
                 _ = Task.Run(() => { try { DiagCollector.SendUrgentAlertSync("[keepalive-fail] " + fail); } catch { } });
+                if (code == 404 || (!string.IsNullOrEmpty(body) && body.IndexOf("VM not found", StringComparison.OrdinalIgnoreCase) >= 0))
+                    Program.TriggerUrgentDataSync("keepalive-404");
                 _workingVariant = null;
                 return false;
             }

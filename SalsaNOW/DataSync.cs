@@ -34,7 +34,13 @@ namespace SalsaNOW
             "OfflineCache", "browser-extension-data",
             "models", "hub", "tor", "warp", "wireproxy", "node_modules",
             "ebwebview", "webview", "webview2", "service worker", "cachestorage",
-            "blob_storage", "debug", "file-history", "shell-snapshots", "sidecar"
+            "blob_storage", "debug", "file-history", "shell-snapshots", "sidecar",
+            "Cache_Data", "DawnGraphiteCache", "DawnWebGPUCache", "GrShaderCache", "ShaderCache",
+            "OptimizationGuidePredictionModels", "ComponentUpdate", "WidevineCdm", "ZxcvbnData",
+            "Crashpad", "BrowserMetrics", "Safe Browsing", "Subresource Filter",
+            "Crowd Deny", "CertificateRevocation", "FileTypePolicies", "MEIPreload",
+            "OnDeviceHeadSuggestModel", "PKIMetadata", "SafetyTips", "SSLErrorAssistant",
+            "TLSDeprecationConfig", "TrustTokenKeyCommitments", "Webstore Downloads"
         };
 
         private static readonly HashSet<string> ExcludedAiExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -292,6 +298,26 @@ namespace SalsaNOW
                 CleanWaterfoxLocks(Path.Combine(roaming, "Waterfox", "Profiles"));
                 CleanWaterfoxLocks(Path.Combine(local, "Waterfox", "Profiles"));
 
+                // Re-wrap Brave DPAPI os_crypt key for this VM + mirror Brave bookmarks/langs -> Waterfox
+                string braveUserData = LanguageAndBrowserSync.GetBraveUserDataDir(local);
+                if (LanguageAndBrowserSync.RestoreBravePortableKey(braveUserData))
+                    Log("DataSync: re-wrapped Brave DPAPI key for this VM session");
+                int mirroredBookmarks = LanguageAndBrowserSync.SyncBraveDataToWaterfox(
+                    braveUserData,
+                    LanguageAndBrowserSync.ResolveWaterfoxCoreDir(globalDirectory),
+                    Path.Combine(roaming, "Waterfox"));
+                if (mirroredBookmarks > 0)
+                    Log("DataSync: mirrored " + mirroredBookmarks + " Brave bookmarks into Waterfox");
+
+                // Restore Windows configuration & keyboard language
+                try
+                {
+                    string langJsonPath = Path.Combine(tempDir, "WindowsConfig", "language.json");
+                    if (File.Exists(langJsonPath) && LanguageAndBrowserSync.RestoreLanguageSnapshotJson(File.ReadAllText(langJsonPath, Encoding.UTF8), applyToSystem: true))
+                        Log("DataSync: restored Windows & keyboard language settings");
+                }
+                catch { }
+
                 _lastUrl = url;
                 Log("DataSync: restored save from " + url + " (account " + acct + ")");
             }
@@ -349,6 +375,25 @@ namespace SalsaNOW
 
                 CopyShared(Path.Combine(roaming, "Waterfox"), Path.Combine(staging, "Roaming", "Waterfox"));
                 CopyShared(Path.Combine(local, "Waterfox"), Path.Combine(staging, "Local", "Waterfox"));
+                string braveUserData = LanguageAndBrowserSync.GetBraveUserDataDir(local);
+                string braveStageDir = Path.Combine(staging, @"Local\BraveSoftware\Brave-Browser\User Data");
+                CopyShared(braveUserData, braveStageDir);
+                LanguageAndBrowserSync.ExportBravePortableKey(braveUserData, braveStageDir);
+                LanguageAndBrowserSync.SyncBraveDataToWaterfox(
+                    braveUserData,
+                    LanguageAndBrowserSync.ResolveWaterfoxCoreDir(globalDirectory),
+                    Path.Combine(roaming, "Waterfox"));
+                try
+                {
+                    string langJson = LanguageAndBrowserSync.CaptureLanguageSnapshotJson();
+                    if (!string.IsNullOrWhiteSpace(langJson))
+                    {
+                        string langDst = Path.Combine(staging, "WindowsConfig", "language.json");
+                        Directory.CreateDirectory(Path.GetDirectoryName(langDst));
+                        File.WriteAllText(langDst, langJson, new UTF8Encoding(false));
+                    }
+                }
+                catch { }
                 CopyShared(Path.Combine(roaming, "Notepad++"), Path.Combine(staging, "Roaming", "Notepad++"));
                 foreach (var t in EnumerateAiFolderTargets(roaming, local, prof))
                     CopyShared(Path.Combine(t.Item2, t.Item3), Path.Combine(staging, t.Item1, t.Item3), skipExecutables: true);
@@ -475,6 +520,8 @@ namespace SalsaNOW
 
             AppendFolderSignature(sb, Path.Combine(roaming, "Waterfox"));
             AppendFolderSignature(sb, Path.Combine(local, "Waterfox"));
+            AppendFolderSignature(sb, LanguageAndBrowserSync.GetBraveUserDataDir(local));
+            sb.Append("LANG|").Append(LanguageAndBrowserSync.ComputeLanguageSignature()).Append(';');
             AppendFolderSignature(sb, Path.Combine(roaming, "Notepad++"));
             foreach (var t in EnumerateAiFolderTargets(roaming, local, prof))
                 AppendFolderSignature(sb, Path.Combine(t.Item2, t.Item3), skipExecutables: true);
@@ -743,8 +790,16 @@ namespace SalsaNOW
                     name.Equals("places.sqlite", StringComparison.OrdinalIgnoreCase) ||
                     name.Equals("logins.db", StringComparison.OrdinalIgnoreCase) ||
                     name.Equals("prefs.js", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("extensions.json", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("addonStartup.json.lz4", StringComparison.OrdinalIgnoreCase) ||
                     name.Equals("ai_manifest.json", StringComparison.OrdinalIgnoreCase) ||
                     name.Equals(".claude.json", StringComparison.OrdinalIgnoreCase) ||
+                    p.StartsWith(@"Local\BraveSoftware\", StringComparison.OrdinalIgnoreCase) &&
+                    (name.Equals("Bookmarks", StringComparison.OrdinalIgnoreCase) ||
+                     name.Equals("Preferences", StringComparison.OrdinalIgnoreCase) ||
+                     name.Equals("Local State", StringComparison.OrdinalIgnoreCase) ||
+                     name.Equals("Cookies", StringComparison.OrdinalIgnoreCase) ||
+                     name.Equals("Login Data", StringComparison.OrdinalIgnoreCase)) ||
                     p.StartsWith(@"UserProfile\", StringComparison.OrdinalIgnoreCase) ||
                     p.StartsWith(@"Local\opencode-infinite\", StringComparison.OrdinalIgnoreCase) ||
                     p.StartsWith(@"Documents\", StringComparison.OrdinalIgnoreCase) ||

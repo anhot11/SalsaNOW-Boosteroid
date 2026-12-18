@@ -23,7 +23,7 @@ namespace SalsaNOW
         {
             "main", "DXGCap", "LaunchersHelper", "filebeat", "guest-agent", "tvnserver",
             "steam", "steamservice", "steamwebhelper", "Brawlhalla", "Daymare_MASTER", "WerFault", "wermgr",
-            "waterfox", "explorer", "msedge", "cmd", "powershell", "conhost", "taskmgr",
+            "waterfox", "brave", "opencode-desktop", "explorer", "msedge", "cmd", "powershell", "conhost", "taskmgr",
             "audiorepeater", "audiorepeater1",
             "SystemInformer", "Explorer++", "7zFM", "notepad++", "fdm", "GameBar"
         };
@@ -141,9 +141,10 @@ namespace SalsaNOW
 
                         // 3. Idle timer milestones & zero-delta anti-idle keepalive
                         long idleMs = NativeMethods.GetLastInputIdleMs();
-                        if (enableAntiIdle && idleMs >= 45000 && (DateTime.UtcNow - lastAntiIdleUtc).TotalSeconds >= 45)
+                        if (enableAntiIdle && idleMs >= 25000 && (DateTime.UtcNow - lastAntiIdleUtc).TotalSeconds >= 25)
                         {
                             lastAntiIdleUtc = DateTime.UtcNow;
+                            NativeMethods.SetKeepDisplayAwake(true);
                             if (NativeMethods.PulseZeroMouseInput())
                                 Record("Anti-idle pulse sent (idleMs=" + idleMs + ")");
                         }

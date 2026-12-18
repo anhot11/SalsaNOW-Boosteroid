@@ -1,5 +1,6 @@
 using Microsoft.Win32;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -198,7 +199,10 @@ namespace SalsaNOW
                         string shortcutArgs = isSystemInformer ? "-nokph" : null;
                         CreateAppShortcuts(app.name, appZipExe, binDir, shortcutArgs);
                         if (isWaterfox)
+                        {
                             ConfigureWaterfoxDoh(binDir);
+                            await InstallWaterfoxUBlockAsync(binDir);
+                        }
                         else if (isSystemInformer)
                             ConfigureSystemInformer(binDir);
                         else if (isSevenZip)
@@ -309,10 +313,39 @@ namespace SalsaNOW
             catch (Exception ex) { SalsaLogger.Error("Shortcut creation failed for " + name + ": " + ex.Message); }
         }
 
-        // Enables direct Cloudflare DoH inside Waterfox via enterprise policy.
+        private const string UBlockOriginAddonId = "uBlock0@raymondhill.net";
+        private const string UBlockOriginXpiUrl = "https://addons.mozilla.org/firefox/downloads/latest/ublock-origin/latest.xpi";
+
+        internal static async Task InstallWaterfoxUBlockAsync(string waterfoxDir)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(waterfoxDir) || !Directory.Exists(waterfoxDir)) return;
+                string extDir = Path.Combine(waterfoxDir, "distribution", "extensions");
+                Directory.CreateDirectory(extDir);
+                string xpiPath = Path.Combine(extDir, UBlockOriginAddonId + ".xpi");
+                if (!File.Exists(xpiPath) || new FileInfo(xpiPath).Length < MinDownloadBytes)
+                {
+                    string tmp = xpiPath + ".download";
+                    await NetUtils.DownloadFileAsync(UBlockOriginXpiUrl, tmp, 45000, 3).ConfigureAwait(false);
+                    VerifyDownloadedSize(tmp, "uBlock Origin");
+                    if (File.Exists(xpiPath)) File.Delete(xpiPath);
+                    File.Move(tmp, xpiPath);
+                    NativeMethods.RemoveZoneIdentifier(xpiPath);
+                }
+                ConfigureWaterfoxDoh(waterfoxDir);
+                SalsaLogger.Info("Waterfox: uBlock Origin preparado (" + Path.GetFileName(xpiPath) + ").");
+            }
+            catch (Exception ex)
+            {
+                SalsaLogger.Warn("Waterfox uBlock prefetch warning (se usara URL de Mozilla): " + NetUtils.DescribeError(ex));
+            }
+        }
+
+        // Enables direct Cloudflare DoH, uBlock Origin policy, language preservation, and optional Brave bookmarks inside Waterfox.
         // Waterfox enables Oblivious HTTP (network.trr.use_ohttp=true -> dooh.waterfox.net) by default,
         // which fails when Boosteroid's DNS sinkhole blocks *.waterfox.net / dooh.cloudflare-dns.com.
-        internal static void ConfigureWaterfoxDoh(string waterfoxDir)
+        internal static void ConfigureWaterfoxDoh(string waterfoxDir, JArray managedBookmarksOverride = null, string preferredAcceptLanguages = null)
         {
             try
             {
@@ -320,61 +353,104 @@ namespace SalsaNOW
                 string distDir = Path.Combine(waterfoxDir, "distribution");
                 Directory.CreateDirectory(distDir);
                 string policyPath = Path.Combine(distDir, "policies.json");
-                const string policyJson =
-                    "{\n" +
-                    "  \"policies\": {\n" +
-                    "    \"DNSOverHTTPS\": {\n" +
-                    "      \"Enabled\": true,\n" +
-                    "      \"ProviderURL\": \"https://1.1.1.1/dns-query\",\n" +
-                    "      \"Fallback\": false,\n" +
-                    "      \"Locked\": false\n" +
-                    "    },\n" +
-                    "    \"SearchEngines\": {\n" +
-                    "      \"Add\": [\n" +
-                    "        {\n" +
-                    "          \"Name\": \"GoogleSearch\",\n" +
-                    "          \"URLTemplate\": \"https://www.google.com/search?q={searchTerms}\"\n" +
-                    "        }\n" +
-                    "      ],\n" +
-                    "      \"Default\": \"GoogleSearch\"\n" +
-                    "    },\n" +
-                    "    \"DontCheckDefaultBrowser\": true,\n" +
-                    "    \"DisableTelemetry\": true,\n" +
-                    "    \"DisableFirefoxStudies\": true,\n" +
-                    "    \"DisablePocket\": true,\n" +
-                    "    \"NoDefaultBookmarks\": true,\n" +
-                    "    \"OverrideFirstRunPage\": \"\",\n" +
-                    "    \"OverridePostUpdatePage\": \"\",\n" +
-                    "    \"DisplayBookmarksToolbar\": \"always\",\n" +
-                    "    \"Bookmarks\": [\n" +
-                    "      { \"Title\": \"YouTube\", \"URL\": \"https://www.youtube.com\", \"Placement\": \"toolbar\" },\n" +
-                    "      { \"Title\": \"YT Music\", \"URL\": \"https://music.youtube.com\", \"Placement\": \"toolbar\" },\n" +
-                    "      { \"Title\": \"Kick\", \"URL\": \"https://kick.com\", \"Placement\": \"toolbar\" },\n" +
-                    "      { \"Title\": \"GitHub\", \"URL\": \"https://github.com\", \"Placement\": \"toolbar\" },\n" +
-                    "      { \"Title\": \"Sendit\", \"URL\": \"https://sendit.sh\", \"Placement\": \"toolbar\" }\n" +
-                    "    ],\n" +
-                    "    \"Preferences\": {\n" +
-                    "      \"network.trr.use_ohttp\": { \"Value\": false, \"Status\": \"default\" },\n" +
-                    "      \"network.trr.ohttp.relay_uri\": { \"Value\": \"\", \"Status\": \"default\" },\n" +
-                    "      \"network.trr.ohttp.config_uri\": { \"Value\": \"\", \"Status\": \"default\" },\n" +
-                    "      \"network.trr.ohttp.uri\": { \"Value\": \"\", \"Status\": \"default\" },\n" +
-                    "      \"network.trr.confirmationNS\": { \"Value\": \"skip\", \"Status\": \"default\" },\n" +
-                    "      \"network.trr.request_timeout_mode_trronly_ms\": { \"Value\": 5000, \"Status\": \"default\" },\n" +
-                    "      \"browser.startup.homepage_override.mstone\": { \"Value\": \"ignore\", \"Status\": \"default\" },\n" +
-                    "      \"browser.aboutwelcome.enabled\": { \"Value\": false, \"Status\": \"default\" },\n" +
-                    "      \"trailhead.firstrun.didSeeAboutWelcome\": { \"Value\": true, \"Status\": \"default\" },\n" +
-                    "      \"browser.tabs.warnOnClose\": { \"Value\": false, \"Status\": \"default\" },\n" +
-                    "      \"browser.shell.checkDefaultBrowser\": { \"Value\": false, \"Status\": \"default\" },\n" +
-                    "      \"ui.systemUsesDarkTheme\": { \"Value\": 1, \"Status\": \"default\" },\n" +
-                    "      \"media.autoplay.default\": { \"Value\": 0, \"Status\": \"default\" },\n" +
-                    "      \"intl.accept_languages\": { \"Value\": \"es-ES, es, en-US, en\", \"Status\": \"default\" },\n" +
-                    "      \"media.hardwaremediakeys.enabled\": { \"Value\": true, \"Status\": \"default\" },\n" +
-                    "      \"dom.webaudio.enabled\": { \"Value\": true, \"Status\": \"default\" }\n" +
-                    "    }\n" +
-                    "  }\n" +
-                    "}\n";
-                File.WriteAllText(policyPath, policyJson);
-                SalsaLogger.Info("Configured Waterfox DoH & UX policy (1.1.1.1, OHTTP disabled, bookmarks toolbar).");
+
+                JArray existingManaged = null;
+                string existingAcceptLang = null;
+                if (File.Exists(policyPath))
+                {
+                    try
+                    {
+                        var oldPol = JObject.Parse(File.ReadAllText(policyPath));
+                        if (managedBookmarksOverride == null)
+                            existingManaged = oldPol["policies"]?["ManagedBookmarks"] as JArray;
+                        if (string.IsNullOrWhiteSpace(preferredAcceptLanguages))
+                            existingAcceptLang = Convert.ToString(oldPol["policies"]?["Preferences"]?["intl.accept_languages"]?["Value"]);
+                    }
+                    catch { }
+                }
+
+                string localXpi = Path.Combine(distDir, "extensions", UBlockOriginAddonId + ".xpi");
+                string ublockInstallUrl = (File.Exists(localXpi) && new FileInfo(localXpi).Length >= MinDownloadBytes)
+                    ? new Uri(localXpi).AbsoluteUri
+                    : UBlockOriginXpiUrl;
+
+                string acceptLangs = !string.IsNullOrWhiteSpace(preferredAcceptLanguages)
+                    ? preferredAcceptLanguages.Trim()
+                    : (!string.IsNullOrWhiteSpace(existingAcceptLang) ? existingAcceptLang : "es-ES, es, en-US, en");
+
+                var policies = new JObject
+                {
+                    ["DNSOverHTTPS"] = new JObject
+                    {
+                        ["Enabled"] = true,
+                        ["ProviderURL"] = "https://1.1.1.1/dns-query",
+                        ["Fallback"] = false,
+                        ["Locked"] = false
+                    },
+                    ["SearchEngines"] = new JObject
+                    {
+                        ["Add"] = new JArray
+                        {
+                            new JObject
+                            {
+                                ["Name"] = "GoogleSearch",
+                                ["URLTemplate"] = "https://www.google.com/search?q={searchTerms}"
+                            }
+                        },
+                        ["Default"] = "GoogleSearch"
+                    },
+                    ["ExtensionSettings"] = new JObject
+                    {
+                        [UBlockOriginAddonId] = new JObject
+                        {
+                            ["installation_mode"] = "force_installed",
+                            ["install_url"] = ublockInstallUrl
+                        }
+                    },
+                    ["DontCheckDefaultBrowser"] = true,
+                    ["DisableTelemetry"] = true,
+                    ["DisableFirefoxStudies"] = true,
+                    ["DisablePocket"] = true,
+                    ["NoDefaultBookmarks"] = true,
+                    ["OverrideFirstRunPage"] = "",
+                    ["OverridePostUpdatePage"] = "",
+                    ["DisplayBookmarksToolbar"] = "always",
+                    ["Bookmarks"] = new JArray
+                    {
+                        new JObject { ["Title"] = "YouTube", ["URL"] = "https://www.youtube.com", ["Placement"] = "toolbar" },
+                        new JObject { ["Title"] = "YT Music", ["URL"] = "https://music.youtube.com", ["Placement"] = "toolbar" },
+                        new JObject { ["Title"] = "Kick", ["URL"] = "https://kick.com", ["Placement"] = "toolbar" },
+                        new JObject { ["Title"] = "GitHub", ["URL"] = "https://github.com", ["Placement"] = "toolbar" },
+                        new JObject { ["Title"] = "Sendit", ["URL"] = "https://sendit.sh", ["Placement"] = "toolbar" }
+                    },
+                    ["Preferences"] = new JObject
+                    {
+                        ["network.trr.use_ohttp"] = new JObject { ["Value"] = false, ["Status"] = "default" },
+                        ["network.trr.ohttp.relay_uri"] = new JObject { ["Value"] = "", ["Status"] = "default" },
+                        ["network.trr.ohttp.config_uri"] = new JObject { ["Value"] = "", ["Status"] = "default" },
+                        ["network.trr.ohttp.uri"] = new JObject { ["Value"] = "", ["Status"] = "default" },
+                        ["network.trr.confirmationNS"] = new JObject { ["Value"] = "skip", ["Status"] = "default" },
+                        ["network.trr.request_timeout_mode_trronly_ms"] = new JObject { ["Value"] = 5000, ["Status"] = "default" },
+                        ["browser.startup.homepage_override.mstone"] = new JObject { ["Value"] = "ignore", ["Status"] = "default" },
+                        ["browser.aboutwelcome.enabled"] = new JObject { ["Value"] = false, ["Status"] = "default" },
+                        ["trailhead.firstrun.didSeeAboutWelcome"] = new JObject { ["Value"] = true, ["Status"] = "default" },
+                        ["browser.tabs.warnOnClose"] = new JObject { ["Value"] = false, ["Status"] = "default" },
+                        ["browser.shell.checkDefaultBrowser"] = new JObject { ["Value"] = false, ["Status"] = "default" },
+                        ["ui.systemUsesDarkTheme"] = new JObject { ["Value"] = 1, ["Status"] = "default" },
+                        ["media.autoplay.default"] = new JObject { ["Value"] = 0, ["Status"] = "default" },
+                        ["intl.accept_languages"] = new JObject { ["Value"] = acceptLangs, ["Status"] = "default" },
+                        ["media.hardwaremediakeys.enabled"] = new JObject { ["Value"] = true, ["Status"] = "default" },
+                        ["dom.webaudio.enabled"] = new JObject { ["Value"] = true, ["Status"] = "default" }
+                    }
+                };
+
+                JArray finalManaged = managedBookmarksOverride ?? existingManaged;
+                if (finalManaged != null && finalManaged.Count > 0)
+                    policies["ManagedBookmarks"] = finalManaged;
+
+                var root = new JObject { ["policies"] = policies };
+                File.WriteAllText(policyPath, root.ToString(Formatting.Indented));
+                SalsaLogger.Info("Configured Waterfox DoH, uBlock Origin & UX policy (1.1.1.1, OHTTP disabled, bookmarks toolbar).");
             }
             catch (Exception ex)
             {

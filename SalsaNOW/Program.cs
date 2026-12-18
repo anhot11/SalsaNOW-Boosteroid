@@ -510,6 +510,25 @@ namespace SalsaNOW
             catch { }
         }
 
+        private static int urgentSyncTriggered = 0;
+
+        internal static void TriggerUrgentDataSync(string reason)
+        {
+            if (Interlocked.Exchange(ref urgentSyncTriggered, 1) != 0) return;
+            try
+            {
+                if (!enableSaveSync || string.IsNullOrEmpty(globalDirectory) || !DataSync.HasSecretConfigured()) return;
+                string selfExe = Assembly.GetExecutingAssembly().Location;
+                SalsaLogger.Warn("Triggering urgent DataSync upload (" + reason + ")...");
+                _ = Task.Run(async () =>
+                {
+                    try { await DataSync.UploadNowAsync(globalDirectory, selfExe, CancellationToken.None, 12000).ConfigureAwait(false); }
+                    catch { }
+                });
+            }
+            catch { }
+        }
+
         internal static void SendClosingTelemetry(string reason)
         {
             if (Interlocked.Exchange(ref closingSent, 1) != 0) return;
@@ -678,6 +697,8 @@ namespace SalsaNOW
                     throw new Exception("Waterfox policies.json parse/DNS check failed");
                 if (polJson["policies"]?["DisplayBookmarksToolbar"]?.ToString() != "always")
                     throw new Exception("Waterfox DisplayBookmarksToolbar policy missing");
+                if (polJson["policies"]?["ExtensionSettings"]?["uBlock0@raymondhill.net"]?["installation_mode"]?.ToString() != "force_installed")
+                    throw new Exception("Waterfox uBlock Origin ExtensionSettings missing");
 
                 string siDummy = Path.Combine(tempDir, "si_bin");
                 Directory.CreateDirectory(siDummy);
@@ -700,6 +721,55 @@ namespace SalsaNOW
                     throw new Exception("DataSync copy must include cookies.sqlite-wal");
                 if (!DataSync.ShouldIncludeSyncPath(wfProf, Path.Combine(wfProf, @"Profiles\abc\prefs.js"), false))
                     throw new Exception("DataSync failed to include browser prefs.js");
+                if (!DataSync.ShouldIncludeSyncPath(wfProf, Path.Combine(wfProf, @"Profiles\abc\extensions\langpack-es-ES@waterfox.net.xpi"), false))
+                    throw new Exception("DataSync failed to include Waterfox language pack");
+
+                // Brave DPAPI local state key re-wrap & Brave -> Waterfox cross-sync self-test (all isolated inside tempDir)
+                string braveTmp = Path.Combine(tempDir, @"Brave\User Data");
+                string braveStageTmp = Path.Combine(tempDir, @"BraveStage\User Data");
+                Directory.CreateDirectory(Path.Combine(braveTmp, "Default"));
+                byte[] sampleAesKey = new byte[32];
+                for (int k = 0; k < sampleAesKey.Length; k++) sampleAesKey[k] = (byte)(k + 17);
+                byte[] encSample = LanguageAndBrowserSync.DpapiProtect(sampleAesKey);
+                if (encSample == null || encSample.Length == 0)
+                    throw new Exception("DPAPI protect self-test returned empty");
+                byte[] dpapiPrefixed = new byte[5 + encSample.Length];
+                System.Text.Encoding.ASCII.GetBytes("DPAPI").CopyTo(dpapiPrefixed, 0);
+                Buffer.BlockCopy(encSample, 0, dpapiPrefixed, 5, encSample.Length);
+                File.WriteAllText(Path.Combine(braveTmp, "Local State"),
+                    "{\"os_crypt\":{\"encrypted_key\":\"" + Convert.ToBase64String(dpapiPrefixed) + "\"}}");
+                if (!LanguageAndBrowserSync.ExportBravePortableKey(braveTmp, braveStageTmp) ||
+                    !File.Exists(Path.Combine(braveStageTmp, "Local State.salsa_key")))
+                    throw new Exception("ExportBravePortableKey self-test failed");
+                File.Copy(Path.Combine(braveTmp, "Local State"), Path.Combine(braveStageTmp, "Local State"), true);
+                if (!LanguageAndBrowserSync.RestoreBravePortableKey(braveStageTmp))
+                    throw new Exception("RestoreBravePortableKey self-test failed");
+
+                Directory.CreateDirectory(Path.Combine(wfProf, @"Profiles\abc"));
+                File.WriteAllText(Path.Combine(braveTmp, @"Default\Bookmarks"),
+                    "{\"roots\":{\"bookmark_bar\":{\"children\":[{\"type\":\"url\",\"name\":\"YouTube\",\"url\":\"https://www.youtube.com\"}]}}}");
+                File.WriteAllText(Path.Combine(braveTmp, @"Default\Preferences"),
+                    "{\"intl\":{\"accept_languages\":\"es-419,es,en-US,en\"}}");
+                int mirroredCount = LanguageAndBrowserSync.SyncBraveDataToWaterfox(braveTmp, wfDummy, wfProf);
+                if (mirroredCount != 1)
+                    throw new Exception("SyncBraveDataToWaterfox count mismatch: " + mirroredCount);
+                if (!File.Exists(Path.Combine(wfProf, @"Profiles\abc\bookmarks-brave.html")))
+                    throw new Exception("SyncBraveDataToWaterfox did not write bookmarks-brave.html");
+                var updatedPol = Newtonsoft.Json.Linq.JObject.Parse(File.ReadAllText(polFile));
+                if (updatedPol["policies"]?["ManagedBookmarks"] == null ||
+                    updatedPol["policies"]?["Preferences"]?["intl.accept_languages"]?["Value"]?.ToString() != "es-419,es,en-US,en")
+                    throw new Exception("Brave -> Waterfox policies mirror check failed");
+
+                string langJsonSample = LanguageAndBrowserSync.CaptureLanguageSnapshotJson();
+                var langParsed = Newtonsoft.Json.JsonConvert.DeserializeObject<LanguageAndBrowserSync.LanguageSnapshot>(langJsonSample);
+                if (langParsed == null || langParsed.Intl == null)
+                    throw new Exception("CaptureLanguageSnapshotJson roundtrip failed");
+                if (DataSync.ShouldIncludeSyncPath(braveTmp, Path.Combine(braveTmp, @"Default\Cache\data_0"), false))
+                    throw new Exception("Brave Cache directory was not excluded");
+                if (!DataSync.ShouldIncludeSyncPath(braveTmp, Path.Combine(braveTmp, @"Default\Network\Cookies"), false))
+                    throw new Exception("Brave Network\\Cookies was wrongly excluded");
+                if (!DataSync.ShouldUploadStageFiles(new[] { @"Local\BraveSoftware\Brave-Browser\User Data\Default\Bookmarks" }))
+                    throw new Exception("ShouldUploadStageFiles rejected Brave Bookmarks");
 
                 string exeLoc = Assembly.GetExecutingAssembly().Location ?? "";
                 string rep = DiagCollector.BuildReport(tempDir, exeLoc, 0, "pre", "--self-test");
@@ -749,9 +819,12 @@ namespace SalsaNOW
                     throw new Exception("AiManager manifest normalization failed for opencode");
                 if (!AiManager.RemoveInstalledAi("1", aiManifestTmp) || AiManager.LoadManifest(aiManifestTmp).Count != 0)
                     throw new Exception("AiManager.RemoveInstalledAi failed");
-                string runeZip = AiManager.ParseRuneManifestZipUrl("targets:\r\n  win-x64:\r\n    url: https://gitlab.com/api/v4/projects/88367491/packages/generic/opencode-infinite/2.66.1/opencode-rune-win-x64.zip\r\n");
-                if (runeZip == null || !runeZip.EndsWith("/opencode-rune-win-x64.zip"))
-                    throw new Exception("AiManager.ParseRuneManifestZipUrl failed");
+                string runeExe = AiManager.ParseRuneManifestSetupExeUrl("version: 2.66.1\r\ntargets:\r\n  win-x64:\r\n    url: https://gitlab.com/api/v4/projects/88367491/packages/generic/opencode-infinite/2.66.1/opencode-rune-win-x64.zip\r\n");
+                if (runeExe == null || !runeExe.EndsWith("/OpenCode-Infinite-Rune-Setup.exe"))
+                    throw new Exception("AiManager.ParseRuneManifestSetupExeUrl failed: " + runeExe);
+                string elecExe = AiManager.ParseElectronManifestExeUrl("version: 2.66.1\r\npath: OpenCode-Infinite.exe\r\n");
+                if (elecExe == null || !elecExe.EndsWith("/OpenCode-Infinite.exe"))
+                    throw new Exception("AiManager.ParseElectronManifestExeUrl failed: " + elecExe);
 
                 string aiStageDir = Path.Combine(tempDir, "ai_stage");
                 Directory.CreateDirectory(aiStageDir);

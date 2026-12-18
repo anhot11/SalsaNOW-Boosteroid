@@ -35,7 +35,9 @@ namespace SalsaNOW
 
         private const string OpenCodeInfiniteRepo = "https://gitlab.com/jekooo/opencode-infinite";
         private const string OpenCodeRuneManifestUrl = "https://gitlab.com/jekooo/opencode-infinite/-/raw/main/latest-rune.yml";
-        private const string OpenCodeRuneFallbackUrl = "https://gitlab.com/api/v4/projects/88367491/packages/generic/opencode-infinite/2.66.1/opencode-rune-win-x64.zip";
+        private const string OpenCodeRuneFallbackUrl = "https://gitlab.com/api/v4/projects/88367491/packages/generic/opencode-infinite/2.66.1/OpenCode-Infinite-Rune-Setup.exe";
+        private const string OpenCodeElectronManifestUrl = "https://gitlab.com/jekooo/opencode-infinite/-/raw/main/latest.yml";
+        private const string OpenCodeElectronFallbackUrl = "https://gitlab.com/api/v4/projects/88367491/packages/generic/opencode-infinite-desktop/2.66.1/OpenCode-Infinite.exe";
         private const string OpenCodeInfiniteBatUrl = "https://gitlab.com/jekooo/opencode-infinite/-/raw/main/OpenCode%20Infinite.bat";
         private const string OpenCodeCliReleaseApi = "https://api.github.com/repos/anomalyco/opencode/releases/latest";
         private const string NodeIndexUrl = "https://nodejs.org/dist/index.json";
@@ -44,12 +46,13 @@ namespace SalsaNOW
 
         internal static readonly AiToolSpec[] Catalog = new[]
         {
-            new AiToolSpec("opencode-rune", "OpenCode Infinite Desktop (Rune)", "App nativa Rust de jekooo/opencode-infinite (GitLab) con rotacion de IP"),
+            new AiToolSpec("opencode-rune", "OpenCode Infinite Rune (.exe GitLab)", "Ejecuta OpenCode-Infinite-Rune-Setup.exe oficial de jekooo/opencode-infinite"),
             new AiToolSpec("opencode-cli", "OpenCode Infinite CLI (.bat + opencode.exe)", "Launcher terminal/web de jekooo/opencode-infinite + OpenCode CLI"),
             new AiToolSpec("claude", "Claude Code CLI", "CLI oficial de Anthropic (@anthropic-ai/claude-code)"),
             new AiToolSpec("gemini", "Gemini CLI", "CLI oficial de Google (@google/gemini-cli)"),
             new AiToolSpec("codex", "Codex CLI", "CLI oficial de OpenAI (@openai/codex)"),
-            new AiToolSpec("ollama", "Ollama (GPU Local)", "Motor local de modelos GGUF con carpeta en S:\\AI\\OllamaModels")
+            new AiToolSpec("ollama", "Ollama (GPU Local)", "Motor local de modelos GGUF con carpeta en S:\\AI\\OllamaModels"),
+            new AiToolSpec("opencode-electron", "OpenCode Infinite Electron (.exe GitLab)", "Ejecuta OpenCode-Infinite.exe one-click de jekooo/opencode-infinite")
         };
 
         private static readonly SemaphoreSlim NodeInstallLock = new SemaphoreSlim(1, 1);
@@ -91,6 +94,11 @@ namespace SalsaNOW
                 case "6":
                 case "ollama":
                     return "ollama";
+                case "7":
+                case "opencode-electron":
+                case "opencode-desktop":
+                case "electron":
+                    return "opencode-electron";
                 default:
                     return "";
             }
@@ -246,21 +254,22 @@ namespace SalsaNOW
                 sb.AppendLine("\"" + exeLoc + "\" --list-ais");
                 sb.AppendLine("echo.");
                 sb.AppendLine("echo   %C_ACC%Instalar y guardar entre sesiones (ESC/C cancela durante descarga):%C_RST%");
-                sb.AppendLine("echo     [1] OpenCode Infinite Desktop (Rune - jekooo/opencode-infinite)");
+                sb.AppendLine("echo     [1] OpenCode Infinite Rune (.exe oficial de GitLab)");
                 sb.AppendLine("echo     [2] OpenCode Infinite CLI (.bat oficial + opencode.exe)");
                 sb.AppendLine("echo     [3] Claude Code CLI (Anthropic)");
                 sb.AppendLine("echo     [4] Gemini CLI (Google)");
                 sb.AppendLine("echo     [5] Codex CLI (OpenAI)");
                 sb.AppendLine("echo     [6] Ollama (LLMs locales en GPU / S:\\AI\\OllamaModels)");
+                sb.AppendLine("echo     [7] OpenCode Infinite Electron (.exe one-click de GitLab)");
                 sb.AppendLine("echo.");
                 sb.AppendLine("echo   %C_WARN%Gestion y limpieza de datos guardados:%C_RST%");
-                sb.AppendLine("echo     [7] Quitar una IA y BORRAR sus datos/archivos (no vuelve a instalarse)");
-                sb.AppendLine("echo     [8] Quitar una IA de auto-instalacion (conservar chats/cuenta)");
-                sb.AppendLine("echo     [9] BORRAR TODAS las IAs y todos los datos guardados en la nube");
+                sb.AppendLine("echo     [8] Quitar una IA y BORRAR sus datos/archivos (no vuelve a instalarse)");
+                sb.AppendLine("echo     [9] Quitar una IA de auto-instalacion (conservar chats/cuenta)");
+                sb.AppendLine("echo     [X] BORRAR TODAS las IAs y todos los datos guardados en la nube");
                 sb.AppendLine("echo     [0] Salir");
                 sb.AppendLine("echo.");
                 sb.AppendLine("set \"op=\"");
-                sb.AppendLine("set /p \"op=  Elige una opcion [0-9]: \"");
+                sb.AppendLine("set /p \"op=  Elige una opcion [0-9/X]: \"");
                 sb.AppendLine("if \"%op%\"==\"0\" exit /b 0");
                 sb.AppendLine("if \"%op%\"==\"1\" ( \"" + exeLoc + "\" --install-ai opencode-rune & pause & goto menu )");
                 sb.AppendLine("if \"%op%\"==\"2\" ( \"" + exeLoc + "\" --install-ai opencode-cli & pause & goto menu )");
@@ -268,20 +277,21 @@ namespace SalsaNOW
                 sb.AppendLine("if \"%op%\"==\"4\" ( \"" + exeLoc + "\" --install-ai gemini & pause & goto menu )");
                 sb.AppendLine("if \"%op%\"==\"5\" ( \"" + exeLoc + "\" --install-ai codex & pause & goto menu )");
                 sb.AppendLine("if \"%op%\"==\"6\" ( \"" + exeLoc + "\" --install-ai ollama & pause & goto menu )");
-                sb.AppendLine("if \"%op%\"==\"7\" goto purge_one");
-                sb.AppendLine("if \"%op%\"==\"8\" goto remove_ai");
-                sb.AppendLine("if \"%op%\"==\"9\" goto purge_all");
+                sb.AppendLine("if \"%op%\"==\"7\" ( \"" + exeLoc + "\" --install-ai opencode-electron & pause & goto menu )");
+                sb.AppendLine("if \"%op%\"==\"8\" goto purge_one");
+                sb.AppendLine("if \"%op%\"==\"9\" goto remove_ai");
+                sb.AppendLine("if /I \"%op%\"==\"X\" goto purge_all");
                 sb.AppendLine("goto menu");
                 sb.AppendLine(":purge_one");
                 sb.AppendLine("set \"pgid=\"");
-                sb.AppendLine("set /p \"pgid=  Escribe el ID o numero (1-6) a BORRAR por completo (Enter=volver): \"");
+                sb.AppendLine("set /p \"pgid=  Escribe el ID o numero (1-7) a BORRAR por completo (Enter=volver): \"");
                 sb.AppendLine("if \"%pgid%\"==\"\" goto menu");
                 sb.AppendLine("\"" + exeLoc + "\" --purge-ai \"%pgid%\"");
                 sb.AppendLine("pause");
                 sb.AppendLine("goto menu");
                 sb.AppendLine(":remove_ai");
                 sb.AppendLine("set \"rmid=\"");
-                sb.AppendLine("set /p \"rmid=  Escribe el ID o numero (1-6) a quitar del auto-inicio (Enter=volver): \"");
+                sb.AppendLine("set /p \"rmid=  Escribe el ID o numero (1-7) a quitar del auto-inicio (Enter=volver): \"");
                 sb.AppendLine("if \"%rmid%\"==\"\" goto menu");
                 sb.AppendLine("\"" + exeLoc + "\" --uninstall-ai \"%rmid%\"");
                 sb.AppendLine("pause");
@@ -561,6 +571,7 @@ namespace SalsaNOW
                 foreach (string baseDir in aiBases)
                 {
                     if (id == "opencode-rune") SafeDeleteDir(Path.Combine(baseDir, "OpenCode-Infinite"));
+                    else if (id == "opencode-electron") SafeDeleteDir(Path.Combine(baseDir, "OpenCode-Infinite-Electron"));
                     else if (id == "opencode-cli") SafeDeleteDir(Path.Combine(baseDir, "OpenCode-Infinite-CLI"));
                     else if (id == "ollama")
                     {
@@ -588,6 +599,7 @@ namespace SalsaNOW
                 if (!skipShortcutsAndUserEnv)
                 {
                     if (id == "opencode-rune") AppInstaller.DeleteAppShortcuts("OpenCode Infinite");
+                    else if (id == "opencode-electron") AppInstaller.DeleteAppShortcuts("OpenCode Infinite Electron");
                     else if (id == "opencode-cli") AppInstaller.DeleteAppShortcuts("OpenCode Infinite CLI");
                     else if (id == "claude") AppInstaller.DeleteAppShortcuts("Claude Code");
                     else if (id == "gemini") AppInstaller.DeleteAppShortcuts("Gemini CLI");
@@ -616,6 +628,13 @@ namespace SalsaNOW
                 {
                     SafeDeleteDir(Path.Combine(roaming, "OpenCode Rune"));
                     SafeDeleteDir(Path.Combine(local, "OpenCode Rune"));
+                    SafeDeleteDir(Path.Combine(local, @"Programs\OpenCode Rune"));
+                }
+                else if (id == "opencode-electron")
+                {
+                    SafeDeleteDir(Path.Combine(roaming, "OpenCode Infinite"));
+                    SafeDeleteDir(Path.Combine(local, "OpenCode Infinite"));
+                    SafeDeleteDir(Path.Combine(local, @"Programs\OpenCode Infinite"));
                 }
                 else if (id == "opencode-cli")
                 {
@@ -624,8 +643,9 @@ namespace SalsaNOW
             }
 
             bool hasAnyOpenCode = remainingManifest.Contains("opencode-rune", StringComparer.OrdinalIgnoreCase)
+                || remainingManifest.Contains("opencode-electron", StringComparer.OrdinalIgnoreCase)
                 || remainingManifest.Contains("opencode-cli", StringComparer.OrdinalIgnoreCase);
-            if (isAll || (!hasAnyOpenCode && (norm == "opencode-rune" || norm == "opencode-cli")))
+            if (isAll || (!hasAnyOpenCode && (norm == "opencode-rune" || norm == "opencode-electron" || norm == "opencode-cli")))
             {
                 SafeDeleteDir(Path.Combine(userProf, @".local\share\opencode"));
                 SafeDeleteDir(Path.Combine(userProf, @".config\opencode"));
@@ -678,6 +698,9 @@ namespace SalsaNOW
                     case "opencode-rune":
                         ok = await InstallOpenCodeInfiniteRuneAsync(aiBase, token, onProgress).ConfigureAwait(false);
                         break;
+                    case "opencode-electron":
+                        ok = await InstallOpenCodeInfiniteElectronAsync(aiBase, token, onProgress).ConfigureAwait(false);
+                        break;
                     case "opencode-cli":
                         ok = await InstallOpenCodeInfiniteCliAsync(aiBase, token, onProgress).ConfigureAwait(false);
                         break;
@@ -723,58 +746,181 @@ namespace SalsaNOW
 
         internal static string ParseRuneManifestZipUrl(string yaml)
         {
-            if (string.IsNullOrEmpty(yaml)) return null;
-            var m = Regex.Match(yaml, @"^\s*url:\s*(https://[^\s""']+\.zip)\s*$", RegexOptions.Multiline | RegexOptions.IgnoreCase);
-            return m.Success ? m.Groups[1].Value.Trim() : null;
+            return ParseRuneManifestSetupExeUrl(yaml);
         }
 
-        private static async Task<string> ResolveOpenCodeRuneZipUrlAsync()
+        internal static string ParseRuneManifestSetupExeUrl(string yaml)
+        {
+            if (string.IsNullOrEmpty(yaml)) return null;
+            var directExe = Regex.Match(yaml, @"^\s*(?:url|path):\s*(https://[^\s""']+\.exe)\s*$", RegexOptions.Multiline | RegexOptions.IgnoreCase);
+            if (directExe.Success) return directExe.Groups[1].Value.Trim();
+
+            var zipMatch = Regex.Match(yaml, @"^\s*url:\s*(https://gitlab\.com/api/v4/projects/\d+/packages/generic/opencode-infinite/([^/\s""']+)/)[^\s""']+\.zip\s*$", RegexOptions.Multiline | RegexOptions.IgnoreCase);
+            if (zipMatch.Success)
+                return zipMatch.Groups[1].Value + "OpenCode-Infinite-Rune-Setup.exe";
+
+            var verMatch = Regex.Match(yaml, @"^\s*version:\s*([^\s""']+)\s*$", RegexOptions.Multiline | RegexOptions.IgnoreCase);
+            if (verMatch.Success)
+                return "https://gitlab.com/api/v4/projects/88367491/packages/generic/opencode-infinite/" + verMatch.Groups[1].Value.Trim() + "/OpenCode-Infinite-Rune-Setup.exe";
+            return null;
+        }
+
+        internal static string ParseElectronManifestExeUrl(string yaml)
+        {
+            if (string.IsNullOrEmpty(yaml)) return null;
+            var directExe = Regex.Match(yaml, @"^\s*(?:url|path):\s*(https://[^\s""']+\.exe)\s*$", RegexOptions.Multiline | RegexOptions.IgnoreCase);
+            if (directExe.Success) return directExe.Groups[1].Value.Trim();
+
+            var verMatch = Regex.Match(yaml, @"^\s*version:\s*([^\s""']+)\s*$", RegexOptions.Multiline | RegexOptions.IgnoreCase);
+            var fileMatch = Regex.Match(yaml, @"^\s*(?:path|url):\s*([^\s""']+\.exe)\s*$", RegexOptions.Multiline | RegexOptions.IgnoreCase);
+            if (verMatch.Success)
+            {
+                string file = fileMatch.Success ? Path.GetFileName(fileMatch.Groups[1].Value.Trim()) : "OpenCode-Infinite.exe";
+                return "https://gitlab.com/api/v4/projects/88367491/packages/generic/opencode-infinite-desktop/" + verMatch.Groups[1].Value.Trim() + "/" + file;
+            }
+            return null;
+        }
+
+        private static async Task<string> ResolveOpenCodeRuneExeUrlAsync()
         {
             try
             {
                 string yml = await NetUtils.DownloadStringAsync(OpenCodeRuneManifestUrl, 12000).ConfigureAwait(false);
-                string url = ParseRuneManifestZipUrl(yml);
+                string url = ParseRuneManifestSetupExeUrl(yml);
                 if (!string.IsNullOrEmpty(url)) return url;
             }
             catch { }
             return OpenCodeRuneFallbackUrl;
         }
 
-        private static async Task<bool> InstallOpenCodeInfiniteRuneAsync(string aiBase, CancellationToken token, Action<long, long> onProgress = null)
+        private static async Task<string> ResolveOpenCodeElectronExeUrlAsync()
         {
-            string appDir = Path.Combine(aiBase, "OpenCode-Infinite");
-            string existingExe = FindFirstFile(appDir, "opencode-desktop.exe");
-            if (string.IsNullOrEmpty(existingExe))
-            {
-                token.ThrowIfCancellationRequested();
-                string zipUrl = await ResolveOpenCodeRuneZipUrlAsync().ConfigureAwait(false);
-                token.ThrowIfCancellationRequested();
-                SalsaLogger.Info("Descargando OpenCode Infinite Desktop (Rune) desde " + OpenCodeInfiniteRepo + "...");
-                await DownloadAndExtractZipAsync(zipUrl, appDir, "opencode-rune", token, onProgress).ConfigureAwait(false);
-                existingExe = FindFirstFile(appDir, "opencode-desktop.exe");
-                if (string.IsNullOrEmpty(existingExe))
-                    throw new FileNotFoundException("No se encontro opencode-desktop.exe tras extraer OpenCode Infinite Rune.");
-            }
-
-            string binDir = Path.GetDirectoryName(existingExe);
-            // Also fetch the companion OpenCode Infinite.bat next to the portable app
             try
             {
-                token.ThrowIfCancellationRequested();
-                string batTarget = Path.Combine(appDir, "OpenCode Infinite.bat");
-                if (!File.Exists(batTarget))
-                    await NetUtils.DownloadFileAsync(OpenCodeInfiniteBatUrl, batTarget, 30000, 3, token).ConfigureAwait(false);
+                string yml = await NetUtils.DownloadStringAsync(OpenCodeElectronManifestUrl, 12000).ConfigureAwait(false);
+                string url = ParseElectronManifestExeUrl(yml);
+                if (!string.IsNullOrEmpty(url)) return url;
             }
-            catch (OperationCanceledException) { throw; }
             catch { }
+            return OpenCodeElectronFallbackUrl;
+        }
 
-            string cliExe = FindFirstFile(appDir, "opencode-cli.exe");
-            if (!string.IsNullOrEmpty(cliExe))
-                AddDirToUserPath(Path.GetDirectoryName(cliExe));
-            AddDirToUserPath(binDir);
-            AppInstaller.CreateAppShortcuts("OpenCode Infinite", existingExe, binDir);
-            SalsaLogger.Info("OpenCode Infinite Desktop listo: " + existingExe);
+        private static string FindInstalledLocalAppExe(string programsSubDir, params string[] preferredNames)
+        {
+            try
+            {
+                string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                string dir = Path.Combine(local, "Programs", programsSubDir);
+                if (!Directory.Exists(dir)) return null;
+                foreach (string name in preferredNames)
+                {
+                    string hit = FindFirstFile(dir, name);
+                    if (!string.IsNullOrEmpty(hit)) return hit;
+                }
+                foreach (string f in Directory.EnumerateFiles(dir, "*.exe", SearchOption.TopDirectoryOnly))
+                {
+                    string fn = Path.GetFileName(f) ?? "";
+                    if (fn.IndexOf("Uninstall", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                    return f;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private static async Task<bool> DownloadAndRunGitLabInstallerAsync(
+            string appDir,
+            string setupFileName,
+            string resolvedUrl,
+            string label,
+            string shortcutName,
+            string localProgramsSubDir,
+            CancellationToken token,
+            Action<long, long> onProgress)
+        {
+            string installed = FindInstalledLocalAppExe(localProgramsSubDir, "opencode-desktop.exe", "OpenCode Rune.exe", "OpenCode Infinite.exe");
+            if (!string.IsNullOrEmpty(installed))
+            {
+                string binDir = Path.GetDirectoryName(installed);
+                AddDirToUserPath(binDir);
+                AppInstaller.CreateAppShortcuts(shortcutName, installed, binDir);
+                SalsaLogger.Info(label + " ya instalado: " + installed);
+                return true;
+            }
+
+            Directory.CreateDirectory(appDir);
+            string setupPath = Path.Combine(appDir, setupFileName);
+            if (!File.Exists(setupPath) || new FileInfo(setupPath).Length < 10L * 1024 * 1024)
+            {
+                token.ThrowIfCancellationRequested();
+                string tmp = setupPath + ".download";
+                SalsaLogger.Info("Descargando " + label + " (.exe oficial desde GitLab)...");
+                await NetUtils.DownloadFileAsync(resolvedUrl, tmp, 600000, 3, token, onProgress).ConfigureAwait(false);
+                long len = File.Exists(tmp) ? new FileInfo(tmp).Length : 0;
+                if (len < 10L * 1024 * 1024)
+                    throw new InvalidDataException("Instalador .exe demasiado pequeno (" + len + " bytes) para " + label);
+                if (File.Exists(setupPath)) File.Delete(setupPath);
+                File.Move(tmp, setupPath);
+            }
+
+            NativeMethods.RemoveZoneIdentifier(setupPath);
+            AppInstaller.CreateAppShortcuts(shortcutName, setupPath, appDir);
+
+            token.ThrowIfCancellationRequested();
+            if (ConsoleUi.IsActive)
+                ConsoleUi.SetActiveProgress(null, "Ejecutando " + setupFileName + " de GitLab...", null);
+
+            SalsaLogger.Info("Ejecutando instalador GitLab: " + setupPath);
+            using (var p = Process.Start(new ProcessStartInfo(setupPath)
+            {
+                WorkingDirectory = appDir,
+                UseShellExecute = true
+            }))
+            {
+                if (p != null)
+                {
+                    await Task.Delay(2500, token).ConfigureAwait(false);
+                    if (p.HasExited && p.ExitCode != 0)
+                        throw new InvalidOperationException(setupFileName + " devolvio codigo de salida " + p.ExitCode);
+                }
+            }
+
+            string afterInstalled = FindInstalledLocalAppExe(localProgramsSubDir, "opencode-desktop.exe", "OpenCode Rune.exe", "OpenCode Infinite.exe");
+            if (!string.IsNullOrEmpty(afterInstalled))
+            {
+                AddDirToUserPath(Path.GetDirectoryName(afterInstalled));
+                AppInstaller.CreateAppShortcuts(shortcutName, afterInstalled, Path.GetDirectoryName(afterInstalled));
+            }
+            SalsaLogger.Info(label + " ejecutado desde GitLab: " + setupPath);
             return true;
+        }
+
+        private static async Task<bool> InstallOpenCodeInfiniteRuneAsync(string aiBase, CancellationToken token, Action<long, long> onProgress = null)
+        {
+            string url = await ResolveOpenCodeRuneExeUrlAsync().ConfigureAwait(false);
+            return await DownloadAndRunGitLabInstallerAsync(
+                Path.Combine(aiBase, "OpenCode-Infinite"),
+                "OpenCode-Infinite-Rune-Setup.exe",
+                url,
+                "OpenCode Infinite Rune",
+                "OpenCode Infinite",
+                "OpenCode Rune",
+                token,
+                onProgress).ConfigureAwait(false);
+        }
+
+        private static async Task<bool> InstallOpenCodeInfiniteElectronAsync(string aiBase, CancellationToken token, Action<long, long> onProgress = null)
+        {
+            string url = await ResolveOpenCodeElectronExeUrlAsync().ConfigureAwait(false);
+            return await DownloadAndRunGitLabInstallerAsync(
+                Path.Combine(aiBase, "OpenCode-Infinite-Electron"),
+                "OpenCode-Infinite.exe",
+                url,
+                "OpenCode Infinite Electron",
+                "OpenCode Infinite Electron",
+                "OpenCode Infinite",
+                token,
+                onProgress).ConfigureAwait(false);
         }
 
         private static async Task<bool> InstallOpenCodeInfiniteCliAsync(string aiBase, CancellationToken token, Action<long, long> onProgress = null)
