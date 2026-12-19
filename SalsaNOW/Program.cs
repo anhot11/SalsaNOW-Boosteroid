@@ -741,8 +741,14 @@ namespace SalsaNOW
                 AppInstaller.ConfigureWaterfoxDoh(wfDummy);
                 string polFile = Path.Combine(wfDummy, @"distribution\policies.json");
                 var polJson = Newtonsoft.Json.Linq.JObject.Parse(File.ReadAllText(polFile));
-                if (polJson["policies"]?["DNSOverHTTPS"]?["Enabled"]?.ToObject<bool>() != true)
-                    throw new Exception("Waterfox policies.json parse/DNS check failed");
+                if (polJson["policies"]?["DNSOverHTTPS"]?["Enabled"]?.ToObject<bool>() != true ||
+                    polJson["policies"]?["DNSOverHTTPS"]?["Fallback"]?.ToObject<bool>() != true)
+                    throw new Exception("Waterfox policies.json parse/DNS fallback check failed");
+                if (polJson["policies"]?["Preferences"]?["network.dns.disableIPv6"]?["Value"]?.ToObject<bool>() != true ||
+                    polJson["policies"]?["Preferences"]?["network.http.http3.enable"]?["Value"]?.ToObject<bool>() != false ||
+                    polJson["policies"]?["Preferences"]?["media.suspend-background-video.enabled"]?["Value"]?.ToObject<bool>() != false ||
+                    polJson["policies"]?["Preferences"]?["media.cache_readahead_limit"]?["Value"]?.ToObject<int>() != 300)
+                    throw new Exception("Waterfox streaming stability prefs check failed");
                 if (polJson["policies"]?["DisplayBookmarksToolbar"]?.ToString() != "always")
                     throw new Exception("Waterfox DisplayBookmarksToolbar policy missing");
                 if (polJson["policies"]?["ExtensionSettings"]?["uBlock0@raymondhill.net"]?["installation_mode"]?.ToString() != "force_installed")

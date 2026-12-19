@@ -424,7 +424,7 @@ namespace SalsaNOW
                     {
                         ["Enabled"] = true,
                         ["ProviderURL"] = "https://1.1.1.1/dns-query",
-                        ["Fallback"] = false,
+                        ["Fallback"] = true,
                         ["Locked"] = false
                     },
                     ["SearchEngines"] = new JObject
@@ -470,14 +470,27 @@ namespace SalsaNOW
                         ["network.trr.ohttp.config_uri"] = new JObject { ["Value"] = "", ["Status"] = "default" },
                         ["network.trr.ohttp.uri"] = new JObject { ["Value"] = "", ["Status"] = "default" },
                         ["network.trr.confirmationNS"] = new JObject { ["Value"] = "skip", ["Status"] = "default" },
-                        ["network.trr.request_timeout_mode_trronly_ms"] = new JObject { ["Value"] = 5000, ["Status"] = "default" },
+                        ["network.trr.disable-ECS"] = new JObject { ["Value"] = true, ["Status"] = "default" },
+                        ["network.trr.request_timeout_ms"] = new JObject { ["Value"] = 3000, ["Status"] = "default" },
+                        ["network.trr.request_timeout_mode_trronly_ms"] = new JObject { ["Value"] = 3000, ["Status"] = "default" },
+                        ["network.dns.disableIPv6"] = new JObject { ["Value"] = true, ["Status"] = "default" },
+                        ["network.http.http3.enable"] = new JObject { ["Value"] = false, ["Status"] = "default" },
+                        ["network.http.keep-alive.timeout"] = new JObject { ["Value"] = 300, ["Status"] = "default" },
                         ["browser.startup.homepage_override.mstone"] = new JObject { ["Value"] = "ignore", ["Status"] = "default" },
                         ["browser.aboutwelcome.enabled"] = new JObject { ["Value"] = false, ["Status"] = "default" },
                         ["trailhead.firstrun.didSeeAboutWelcome"] = new JObject { ["Value"] = true, ["Status"] = "default" },
                         ["browser.tabs.warnOnClose"] = new JObject { ["Value"] = false, ["Status"] = "default" },
+                        ["browser.tabs.unloadOnLowMemory"] = new JObject { ["Value"] = false, ["Status"] = "default" },
                         ["browser.shell.checkDefaultBrowser"] = new JObject { ["Value"] = false, ["Status"] = "default" },
                         ["ui.systemUsesDarkTheme"] = new JObject { ["Value"] = 1, ["Status"] = "default" },
                         ["media.autoplay.default"] = new JObject { ["Value"] = 0, ["Status"] = "default" },
+                        ["media.autoplay.blocking_policy"] = new JObject { ["Value"] = 0, ["Status"] = "default" },
+                        ["dom.media.autoplay-policy-detection.enabled"] = new JObject { ["Value"] = false, ["Status"] = "default" },
+                        ["media.suspend-background-video.enabled"] = new JObject { ["Value"] = false, ["Status"] = "default" },
+                        ["media.cache_readahead_limit"] = new JObject { ["Value"] = 300, ["Status"] = "default" },
+                        ["media.cache_resume_threshold"] = new JObject { ["Value"] = 120, ["Status"] = "default" },
+                        ["media.av1.enabled"] = new JObject { ["Value"] = false, ["Status"] = "default" },
+                        ["dom.timeout.enable_budget_timer_throttling"] = new JObject { ["Value"] = false, ["Status"] = "default" },
                         ["intl.accept_languages"] = new JObject { ["Value"] = acceptLangs, ["Status"] = "default" },
                         ["media.hardwaremediakeys.enabled"] = new JObject { ["Value"] = true, ["Status"] = "default" },
                         ["dom.webaudio.enabled"] = new JObject { ["Value"] = true, ["Status"] = "default" }
@@ -490,7 +503,7 @@ namespace SalsaNOW
 
                 var root = new JObject { ["policies"] = policies };
                 File.WriteAllText(policyPath, root.ToString(Formatting.Indented));
-                SalsaLogger.Info("Configured Waterfox DoH, uBlock Origin & UX policy (1.1.1.1, OHTTP disabled, bookmarks toolbar).");
+                SalsaLogger.Info("Configured Waterfox DoH (fallback on), IPv6/HTTP3 off, media buffer, uBlock & UX policy.");
             }
             catch (Exception ex)
             {
