@@ -357,14 +357,14 @@ namespace SalsaNOW
                         ? Task.Run(async () =>
                         {
                             var appsSw = Stopwatch.StartNew();
-                            await InstallAppsSafeAsync(cleanAppsCts.Token).ConfigureAwait(false);
+                            await InstallAppsSafeAsync(cleanAppsCts.Token, deferBrowserLaunch: enableSaveSync && !cleanMode).ConfigureAwait(false);
                             appsSw.Stop();
                             if (useLoadingUi)
                             {
                                 if (cleanMode)
                                     ConsoleUi.UpdateStep("apps", UiStepState.Cancelled, "Apps base canceladas [DEL]", "Sin apps preinstaladas", appsSw.Elapsed.TotalSeconds);
                                 else
-                                    ConsoleUi.UpdateStep("apps", UiStepState.Done, "Apps base instaladas (Waterfox, utilidades)", "", appsSw.Elapsed.TotalSeconds);
+                                    ConsoleUi.UpdateStep("apps", UiStepState.Done, "Apps base instaladas (Waterfox listo tras restaurar cookies)", "", appsSw.Elapsed.TotalSeconds);
                             }
                         })
                         : Task.CompletedTask;
@@ -384,8 +384,8 @@ namespace SalsaNOW
                         var syncSw = Stopwatch.StartNew();
                         if (useLoadingUi)
                         {
-                            ConsoleUi.UpdateStep("sync", UiStepState.Active, "Restaurando cuentas, cookies y manifiesto...", "Conectando con DataSync...");
-                            ConsoleUi.SetActiveProgress("Restaurando sesion guardada (DataSync)", "Cookies, idioma, fondo, RegBackup y chats...", null);
+                            ConsoleUi.UpdateStep("sync", UiStepState.Active, "Restaurando cuentas, cookies y manifiesto...", "Espera a que termine antes de abrir el navegador");
+                            ConsoleUi.SetActiveProgress("Restaurando cookies (Waterfox bloqueado brevemente)", "Cookies, idioma, fondo, RegBackup y chats...", null);
                         }
                         try
                         {
@@ -412,6 +412,10 @@ namespace SalsaNOW
                                 ConsoleUi.UpdateStep("sync", UiStepState.Failed, "DataSync restore aviso", ex.Message, syncSw.Elapsed.TotalSeconds);
                         }
                     }
+
+                    // Expose Waterfox shortcut (and honor --open-browser) ONLY after cookies are restored
+                    if (!diagOnly && !skipApps && !cleanMode)
+                        AppInstaller.FinalizeWaterfoxShortcutAndLaunch(globalDirectory, openBrowser);
 
                     if (!diagOnly)
                     {
@@ -697,9 +701,9 @@ namespace SalsaNOW
             catch { }
         }
 
-        static async Task InstallAppsSafeAsync(CancellationToken cancelToken)
+        static async Task InstallAppsSafeAsync(CancellationToken cancelToken, bool deferBrowserLaunch)
         {
-            try { await AppInstaller.AppsInstallAsync(globalDirectory, customAppsJsonPath, useRemoteApps, openBrowser, cancelToken); }
+            try { await AppInstaller.AppsInstallAsync(globalDirectory, customAppsJsonPath, useRemoteApps, openBrowser, cancelToken, deferBrowserLaunch); }
             catch (OperationCanceledException) { SalsaLogger.Info("Apps install cancelled (clean mode [DEL])."); }
             catch (Exception ex) { SalsaLogger.Error("Apps install failed: " + ex.Message); }
         }

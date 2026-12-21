@@ -22,7 +22,7 @@ namespace SalsaNOW
         private static readonly string[] RemoteAppUrls = new string[0];
 
         // Parallel installation of user-defined apps from local/embedded (or optional remote) JSON sources
-        public static async Task AppsInstallAsync(string globalDirectory, string customAppsJsonPath, bool useRemoteApps = false, bool openBrowser = false, CancellationToken cancelToken = default)
+        public static async Task AppsInstallAsync(string globalDirectory, string customAppsJsonPath, bool useRemoteApps = false, bool openBrowser = false, CancellationToken cancelToken = default, bool deferBrowserLaunch = false)
         {
             List<Apps> apps = new List<Apps>();
             string loadedFrom = null;
@@ -212,7 +212,10 @@ namespace SalsaNOW
                         bool isSevenZip = string.Equals(app.name, "7-Zip", StringComparison.OrdinalIgnoreCase);
                         bool isCloudStore = string.Equals(app.name, "CloudStore", StringComparison.OrdinalIgnoreCase);
                         string shortcutArgs = isSystemInformer ? "-nokph" : null;
-                        CreateAppShortcuts(app.name, appZipExe, binDir, shortcutArgs);
+                        if (isWaterfox && deferBrowserLaunch)
+                            DeleteAppShortcuts(app.name);
+                        else
+                            CreateAppShortcuts(app.name, appZipExe, binDir, shortcutArgs);
                         if (isWaterfox)
                         {
                             ConfigureWaterfoxDoh(binDir);
@@ -224,7 +227,7 @@ namespace SalsaNOW
                             ConfigureArchiveAssociations(appZipExe);
                         else if (isCloudStore)
                             ConfigureCloudStore(globalDirectory, appDir, binDir);
-                        if (!cancelToken.IsCancellationRequested && (app.run == "true" || (openBrowser && isWaterfox)))
+                        if (!cancelToken.IsCancellationRequested && (app.run == "true" || (openBrowser && isWaterfox && !deferBrowserLaunch)))
                             Process.Start(new ProcessStartInfo(appZipExe) { WorkingDirectory = binDir, UseShellExecute = true });
                     }
                 }
@@ -576,6 +579,21 @@ namespace SalsaNOW
         private static readonly object OpenShellLock = new object();
 
         // Creates shortcuts both on Desktop and inside Start Menu Programs so Open-Shell lists installed apps.
+        internal static void FinalizeWaterfoxShortcutAndLaunch(string globalDirectory, bool openBrowser)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(globalDirectory)) return;
+                string wfExe = Path.Combine(globalDirectory, @"Waterfox\core\waterfox.exe");
+                if (!File.Exists(wfExe)) return;
+                string binDir = Path.GetDirectoryName(wfExe);
+                CreateAppShortcuts("Waterfox", wfExe, binDir);
+                if (openBrowser && Process.GetProcessesByName("waterfox").Length == 0)
+                    Process.Start(new ProcessStartInfo(wfExe) { WorkingDirectory = binDir, UseShellExecute = true });
+            }
+            catch { }
+        }
+
         internal static void CreateAppShortcuts(string name, string target, string workDir, string arguments = null)
         {
             string desktopPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Desktop), name + ".lnk");

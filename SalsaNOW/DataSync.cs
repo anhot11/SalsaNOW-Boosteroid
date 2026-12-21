@@ -311,6 +311,10 @@ namespace SalsaNOW
                 string savedGames = GetSavedGames();
                 string steamRoot = GetSteamRoot();
 
+                // If user opened Waterfox/Brave while cookies were still downloading, pause them briefly so
+                // SQLite/Chromium files aren't locked during restore, then relaunch with cookies active.
+                var reopenedBrowsers = CloseBrowsersForRestore();
+
                 CopyOverwrite(Path.Combine(tempDir, "Roaming"), roaming);
                 CopyOverwrite(Path.Combine(tempDir, "Local"), local);
                 CopyOverwrite(Path.Combine(tempDir, "UserProfile"), prof);
@@ -364,6 +368,8 @@ namespace SalsaNOW
                         Log("DataSync: restored custom wallpaper -> " + Path.GetFileName(restoredWp));
                 }
                 catch { }
+
+                ReopenClosedBrowsers(reopenedBrowsers);
 
                 _lastUrl = url;
                 Log("DataSync: restored save from " + url + " (account " + acct + ")");
@@ -743,6 +749,62 @@ namespace SalsaNOW
                 }
             }
             catch { }
+        }
+
+        private static List<string> CloseBrowsersForRestore()
+        {
+            var exePaths = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string procName in new[] { "waterfox", "brave" })
+            {
+                try
+                {
+                    foreach (var p in System.Diagnostics.Process.GetProcessesByName(procName))
+                    {
+                        try
+                        {
+                            string imgPath;
+                            if (NativeMethods.TryGetProcessImagePath(p.Id, out imgPath) &&
+                                !string.IsNullOrEmpty(imgPath) && File.Exists(imgPath) && seen.Add(imgPath))
+                            {
+                                exePaths.Add(imgPath);
+                            }
+                            if (!p.HasExited)
+                            {
+                                p.CloseMainWindow();
+                                if (!p.WaitForExit(1200))
+                                    p.Kill();
+                                p.WaitForExit(1500);
+                            }
+                        }
+                        catch { }
+                        finally { try { p.Dispose(); } catch { } }
+                    }
+                }
+                catch { }
+            }
+            if (exePaths.Count > 0)
+                Log("DataSync: paused early browser(s) during cookie restore (" + exePaths.Count + ")");
+            return exePaths;
+        }
+
+        private static void ReopenClosedBrowsers(List<string> exePaths)
+        {
+            if (exePaths == null || exePaths.Count == 0) return;
+            foreach (string exe in exePaths)
+            {
+                try
+                {
+                    if (!File.Exists(exe)) continue;
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe)
+                    {
+                        WorkingDirectory = Path.GetDirectoryName(exe),
+                        UseShellExecute = true
+                    });
+                    Log("DataSync: relaunched browser with restored cookies -> " + Path.GetFileName(exe));
+                }
+                catch { }
+            }
         }
 
         static void CleanWaterfoxLocks(string profilesDir)
