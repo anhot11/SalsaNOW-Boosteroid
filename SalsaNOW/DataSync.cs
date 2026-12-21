@@ -867,6 +867,8 @@ namespace SalsaNOW
                     name.Equals("extensions.json", StringComparison.OrdinalIgnoreCase) ||
                     name.Equals("addonStartup.json.lz4", StringComparison.OrdinalIgnoreCase) ||
                     name.Equals("ai_manifest.json", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("cloud_drive.json", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("rclone.conf", StringComparison.OrdinalIgnoreCase) ||
                     name.Equals(".claude.json", StringComparison.OrdinalIgnoreCase) ||
                     name.Equals(".gitconfig", StringComparison.OrdinalIgnoreCase) ||
                     name.Equals("ConsoleHost_history.txt", StringComparison.OrdinalIgnoreCase) ||

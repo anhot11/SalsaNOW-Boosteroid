@@ -51,6 +51,10 @@ namespace SalsaNOW
         private static string installAiId = null;
         private static string uninstallAiId = null;
         private static string purgeAiId = null;
+        private static bool connectDrive = false;
+        private static bool mountDrive = false;
+        private static bool renameDrive = false;
+        private static bool disconnectDrive = false;
         private static bool skipConsoleUi = false;
         private static bool cleanMode = false;
         private static bool selfTest = false;
@@ -125,6 +129,10 @@ namespace SalsaNOW
                 else if (a == "--install-ai" && i + 1 < args.Length) { installAiId = args[++i]; flags.Add(installAiId); }
                 else if (a == "--uninstall-ai" && i + 1 < args.Length) { uninstallAiId = args[++i]; flags.Add(uninstallAiId); }
                 else if (a == "--purge-ai" && i + 1 < args.Length) { purgeAiId = args[++i]; flags.Add(purgeAiId); }
+                else if (a == "--connect-drive") connectDrive = true;
+                else if (a == "--mount-drive") mountDrive = true;
+                else if (a == "--rename-drive") renameDrive = true;
+                else if (a == "--disconnect-drive") disconnectDrive = true;
                 else if (a == "--no-ui") skipConsoleUi = true;
                 else if (a == "--clean" || a == "--fresh" || a == "--no-restore")
                 {
@@ -151,6 +159,7 @@ namespace SalsaNOW
                 return RunSelfTest();
 
             bool isCliCommand = showHelp || selfTest || snapshotNow || listAis
+                || connectDrive || mountDrive || renameDrive || disconnectDrive
                 || !string.IsNullOrEmpty(installAiId)
                 || !string.IsNullOrEmpty(uninstallAiId)
                 || !string.IsNullOrEmpty(purgeAiId);
@@ -167,6 +176,24 @@ namespace SalsaNOW
             if (listAis)
             {
                 AiManager.PrintCatalogStatus();
+                return 0;
+            }
+
+            if (connectDrive || mountDrive || renameDrive || disconnectDrive)
+            {
+                globalDirectory = ResolveGlobalDirectory();
+                Directory.CreateDirectory(globalDirectory);
+                SalsaLogger.Initialize(globalDirectory, writeDiskLog);
+                if (connectDrive)
+                    return (await CloudDriveManager.ConnectInteractiveAsync(globalDirectory, exeLoc, cts.Token)) ? 0 : 1;
+                if (mountDrive)
+                    return (await CloudDriveManager.MountAsync(globalDirectory, cts.Token)) ? 0 : 1;
+                if (renameDrive)
+                {
+                    CloudDriveManager.RenameInteractive(globalDirectory);
+                    return 0;
+                }
+                await CloudDriveManager.DisconnectAsync(globalDirectory, exeLoc, cts.Token);
                 return 0;
             }
 
@@ -389,6 +416,10 @@ namespace SalsaNOW
                     if (!diagOnly)
                     {
                         AiManager.WriteInstallerBat(exeLoc, globalDirectory);
+                        if (!cleanMode)
+                            CloudDriveManager.WriteConnectorBat(exeLoc, globalDirectory);
+                        if (!exitAfterSetup && !cleanMode)
+                            CloudDriveManager.StartAutoMountBackground(globalDirectory, cts.Token);
                         if (!exitAfterSetup && !skipAiRestore && !cleanMode)
                         {
                             if (useLoadingUi)
@@ -683,6 +714,10 @@ namespace SalsaNOW
             Console.WriteLine("  --install-ai <id>  Instala una IA portable y la marca para auto-reinstalacion");
             Console.WriteLine("  --uninstall-ai <i> Desmarca una IA de la auto-reinstalacion");
             Console.WriteLine("  --purge-ai <i|all> Borra datos, sesiones, archivos y manifiesto de la IA");
+            Console.WriteLine("  --connect-drive    Conecta Google Drive (OAuth unico) y monta el disco");
+            Console.WriteLine("  --mount-drive      Monta el disco de Google Drive guardado");
+            Console.WriteLine("  --rename-drive     Cambia la etiqueta o letra del disco en la nube");
+            Console.WriteLine("  --disconnect-drive Desconecta y borra la cuenta de Google Drive");
             Console.WriteLine("  --no-ai-restore    No auto-reinstala IAs previas al iniciar");
             Console.WriteLine("  --no-ui            Omite la pantalla de carga CLI animada al iniciar");
             Console.WriteLine("  --clean, --fresh   Inicia limpio sin apps preinstaladas, cookies ni guardado");
@@ -948,7 +983,29 @@ namespace SalsaNOW
                 if (string.IsNullOrEmpty(smoothBar) || !smoothBar.Contains("\x1b[38;2;") || string.IsNullOrEmpty(pulseBar) || uiFrame.Length < 6 || !plainRow1.Contains("RUNTIMEHOST"))
                     throw new Exception("ConsoleUi ANSI rendering check failed");
 
-                Console.WriteLine("[PASS] Self-test completed successfully (DNS, TLS, Taskbar, SizeGuard, OpenShellXml, CloudStoreEnv, Diag, EmbeddedApps, SessionLock, DataSyncCrypto, AiSync, ConsoleUi).");
+                // CloudDriveManager offline self-test (isolated inside tempDir)
+                if (CloudDriveManager.SanitizeVolumeLabel("Juan: Drive*?") != "Juan Drive")
+                    throw new Exception("CloudDriveManager.SanitizeVolumeLabel failed");
+                if (CloudDriveManager.PickFreeDriveLetter("G", new HashSet<char> { 'C', 'G', 'Z' }) != "Y")
+                    throw new Exception("CloudDriveManager.PickFreeDriveLetter fallback failed");
+                string sampleConf = "[gdrive]\ntype = drive\ntoken = {\"access_token\":\"tok_abc_123\",\"token_type\":\"Bearer\"}\n";
+                if (CloudDriveManager.ExtractAccessTokenFromRcloneConf(sampleConf, "gdrive") != "tok_abc_123")
+                    throw new Exception("CloudDriveManager.ExtractAccessTokenFromRcloneConf failed");
+                string cdDir = Path.Combine(tempDir, "cloud_drive_test");
+                Directory.CreateDirectory(cdDir);
+                File.WriteAllText(CloudDriveManager.GetRcloneConfPath(cdDir), sampleConf);
+                CloudDriveManager.SaveConfig(new CloudDriveManager.CloudDriveConfig { Label = "JuanDrive", DriveLetter = "G", AutoMount = true }, cdDir);
+                if (!CloudDriveManager.HasSavedConfig(cdDir) || CloudDriveManager.LoadConfig(cdDir)?.Label != "JuanDrive")
+                    throw new Exception("CloudDriveManager config save/load failed");
+                string icoFile = CloudDriveManager.WriteCloudDriveIcon(Path.Combine(cdDir, "drive.ico"));
+                byte[] icoBytes = (!string.IsNullOrEmpty(icoFile) && File.Exists(icoFile)) ? File.ReadAllBytes(icoFile) : new byte[0];
+                if (icoBytes.Length < 100 || icoBytes[0] != 0 || icoBytes[1] != 0 || icoBytes[2] != 1 || icoBytes[3] != 0)
+                    throw new Exception("CloudDriveManager.WriteCloudDriveIcon produced invalid ICO");
+                if (!DataSync.ShouldUploadStageFiles(new[] { @"Roaming\RuntimeHost\rclone.conf" }) ||
+                    !DataSync.ShouldUploadStageFiles(new[] { @"Roaming\RuntimeHost\cloud_drive.json" }))
+                    throw new Exception("DataSync.ShouldUploadStageFiles rejected CloudDrive config");
+
+                Console.WriteLine("[PASS] Self-test completed successfully (DNS, TLS, Taskbar, SizeGuard, OpenShellXml, CloudStoreEnv, Diag, EmbeddedApps, SessionLock, DataSyncCrypto, AiSync, ConsoleUi, CloudDrive).");
                 return 0;
             }
             catch (Exception ex)
